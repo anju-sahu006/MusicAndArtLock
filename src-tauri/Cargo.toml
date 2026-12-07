@@ -1,0 +1,31 @@
+[package]
+name = "drawtune-lock"
+version = "0.1.0"
+description = "DrawTune Lock - AI-Based Behavioral Authentication and Secure File Protection System"
+authors = ["DrawTune Lock Team"]
+edition = "2021"
+
+[lib]
+name = "drawtune_lock_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+argon2 = "0.5"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+thiserror = "2"
+ureq = { version = "2", features = ["json"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }

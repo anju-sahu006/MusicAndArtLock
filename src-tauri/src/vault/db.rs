@@ -1,0 +1,526 @@
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension, Result};
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+use crate::crypto::key_slots::{SealedKeySlot, SlotType};
+use crate::os::keystore::OsSecurityProvider;
+use crate::vault::file_ops::{bytes_to_hex, generate_hex_id};
+
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub auth_policy_mode: String,
+    pub failed_attempts: i64,
+    pub locked_until: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultItemRecord {
+    pub id: String,
+    pub user_id: String,
+    pub media_type: String,
+    pub encrypted_filename: String,
+    pub encrypted_original_path: String,
+    pub vault_blob_uuid: String,
+    pub original_size_bytes: i64,
+    pub sha256_plaintext_tag: String,
+    pub locked_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditLogRecord {
+    pub id: String,
+    pub event_type: String,
+    pub auth_method_used: String,
+    pub confidence_score: Option<f64>,
+    pub status: String,
+    pub timestamp: String,
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn now_iso_like() -> String {
+    format!("{}", now_unix_secs())
+}
+
+/// Loads or creates the 256-bit SQLCipher database key sealed by the OS security provider.
+pub fn load_or_create_db_key(
+    provider: &dyn OsSecurityProvider,
+    app_dir: &Path,
+) -> std::result::Result<Zeroizing<String>, String> {
+    fs::create_dir_all(app_dir).map_err(|e| e.to_string())?;
+    let key_file = app_dir.join("db_key.sealed");
+
+    let raw_key = if key_file.exists() {
+        let sealed = fs::read(&key_file).map_err(|e| e.to_string())?;
+        provider
+            .unseal_device_secret("drawtune_sqlcipher_db_key", &sealed)
+            .map_err(|e| e.to_string())?
+    } else {
+        let mut new_key = Zeroizing::new(vec![0u8; 32]);
+        rand::thread_rng().fill_bytes(new_key.as_mut());
+        let sealed = provider
+            .seal_device_secret("drawtune_sqlcipher_db_key", &new_key)
+            .map_err(|e| e.to_string())?;
+        fs::write(&key_file, sealed).map_err(|e| e.to_string())?;
+        new_key
+    };
+
+    Ok(Zeroizing::new(format!("x'{}'", bytes_to_hex(&raw_key))))
+}
+
+/// Initializes the encrypted SQLCipher database schema matching Section 12
+/// of the DrawTune Lock Project Blueprint.
+pub fn open_encrypted_vault_db(path: &str, hex_db_key: &str) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "key", hex_db_key)?;
+    conn.execute_batch(
+        "
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            kdf_salt BLOB NOT NULL,
+            auth_policy_mode TEXT NOT NULL,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
+            locked_until TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS auth_slots (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            slot_type TEXT NOT NULL,
+            wrapped_vmk BLOB NOT NULL,
+            salt_or_iv BLOB NOT NULL,
+            is_enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS behavioral_templates (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            modality TEXT NOT NULL,
+            encrypted_projection_seed BLOB NOT NULL,
+            encrypted_centroid_vec BLOB NOT NULL,
+            calibration_stats BLOB NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            enrolled_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vault_folders (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            parent_folder_id TEXT REFERENCES vault_folders(id) ON DELETE CASCADE,
+            encrypted_name TEXT NOT NULL,
+            original_path_hash TEXT NOT NULL,
+            locked_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vault_items (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            folder_id TEXT REFERENCES vault_folders(id) ON DELETE SET NULL,
+            media_type TEXT NOT NULL,
+            encrypted_filename TEXT NOT NULL,
+            encrypted_original_path TEXT NOT NULL,
+            vault_blob_uuid TEXT NOT NULL UNIQUE,
+            original_size_bytes INTEGER NOT NULL,
+            sha256_plaintext_tag TEXT NOT NULL,
+            is_favorite INTEGER NOT NULL DEFAULT 0,
+            locked_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            event_type TEXT NOT NULL,
+            auth_method_used TEXT NOT NULL,
+            confidence_score REAL,
+            status TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        );
+        ",
+    )?;
+    Ok(conn)
+}
+
+pub fn slot_type_to_str(slot: SlotType) -> &'static str {
+    match slot {
+        SlotType::MasterPassword => "MASTER_PASSWORD",
+        SlotType::HardwareBehavioral => "HARDWARE_BEHAVIORAL",
+        SlotType::BackupPin => "BACKUP_PIN",
+        SlotType::RecoveryKey => "RECOVERY_KEY",
+    }
+}
+
+pub fn create_user_and_slots(
+    conn: &mut Connection,
+    email: &str,
+    display_name: &str,
+    auth_policy_mode: &str,
+    slots: &[SealedKeySlot],
+) -> Result<String> {
+    let tx = conn.transaction()?;
+    let user_id = generate_hex_id();
+    let now = now_iso_like();
+
+    // Remove previous test/unsealed profile if re-initializing intentionally
+    tx.execute("DELETE FROM users", [])?;
+
+    tx.execute(
+        "INSERT INTO users (id, email, display_name, kdf_salt, auth_policy_mode, failed_attempts, locked_until, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6)",
+        params![user_id, email, display_name, &slots[0].salt[..], auth_policy_mode, now],
+    )?;
+
+    for slot in slots {
+        let mut combined_wrapped = Vec::with_capacity(24 + slot.ciphertext.len());
+        combined_wrapped.extend_from_slice(&slot.nonce);
+        combined_wrapped.extend_from_slice(&slot.ciphertext);
+
+        tx.execute(
+            "INSERT INTO auth_slots (id, user_id, slot_type, wrapped_vmk, salt_or_iv, is_enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![
+                generate_hex_id(),
+                user_id,
+                slot_type_to_str(slot.slot_type),
+                combined_wrapped,
+                &slot.salt[..],
+                now
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO audit_logs (id, user_id, event_type, auth_method_used, confidence_score, status, timestamp)
+         VALUES (?1, ?2, 'Zero-Knowledge Vault Created', '4-Slot Key Hierarchy', NULL, 'verified', ?3)",
+        params![generate_hex_id(), user_id, now],
+    )?;
+
+    tx.commit()?;
+    Ok(user_id)
+}
+
+pub fn load_primary_user(conn: &Connection) -> Result<Option<UserRecord>> {
+    conn.query_row(
+        "SELECT id, email, display_name, auth_policy_mode, failed_attempts, locked_until FROM users LIMIT 1",
+        [],
+        |row| {
+            Ok(UserRecord {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                display_name: row.get(2)?,
+                auth_policy_mode: row.get(3)?,
+                failed_attempts: row.get(4)?,
+                locked_until: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn load_enabled_slot_types(conn: &Connection, user_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT slot_type FROM auth_slots WHERE user_id = ?1 AND is_enabled = 1",
+    )?;
+    let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+pub fn load_slot_by_type(
+    conn: &Connection,
+    user_id: &str,
+    slot_type: SlotType,
+) -> Result<Option<SealedKeySlot>> {
+    let row = conn
+        .query_row(
+            "SELECT wrapped_vmk, salt_or_iv FROM auth_slots WHERE user_id = ?1 AND slot_type = ?2 AND is_enabled = 1 LIMIT 1",
+            params![user_id, slot_type_to_str(slot_type)],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+
+    let Some((wrapped, salt_vec)) = row else {
+        return Ok(None);
+    };
+    if wrapped.len() < 24 || salt_vec.len() != 16 {
+        return Ok(None);
+    }
+
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&wrapped[..24]);
+    let ciphertext = wrapped[24..].to_vec();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_vec);
+
+    Ok(Some(SealedKeySlot {
+        slot_type,
+        nonce,
+        salt,
+        ciphertext,
+    }))
+}
+
+pub fn record_failed_attempt(conn: &Connection, user_id: &str) -> Result<(i64, Option<String>)> {
+    let current: i64 = conn.query_row(
+        "SELECT failed_attempts FROM users WHERE id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+    let next_attempts = current + 1;
+    let locked_until = if next_attempts >= 5 {
+        Some((now_unix_secs() + 60).to_string())
+    } else {
+        None
+    };
+
+    conn.execute(
+        "UPDATE users SET failed_attempts = ?1, locked_until = ?2 WHERE id = ?3",
+        params![next_attempts, locked_until, user_id],
+    )?;
+
+    Ok((next_attempts, locked_until))
+}
+
+pub fn reset_failed_attempts(conn: &Connection, user_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?1",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+pub fn insert_vault_item(conn: &Connection, item: &VaultItemRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO vault_items (id, user_id, folder_id, media_type, encrypted_filename, encrypted_original_path, vault_blob_uuid, original_size_bytes, sha256_plaintext_tag, is_favorite, locked_at)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+        params![
+            item.id,
+            item.user_id,
+            item.media_type,
+            item.encrypted_filename,
+            item.encrypted_original_path,
+            item.vault_blob_uuid,
+            item.original_size_bytes,
+            item.sha256_plaintext_tag,
+            item.locked_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_vault_item_records(conn: &Connection, user_id: &str) -> Result<Vec<VaultItemRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, user_id, media_type, encrypted_filename, encrypted_original_path, vault_blob_uuid, original_size_bytes, sha256_plaintext_tag, locked_at
+         FROM vault_items WHERE user_id = ?1 ORDER BY rowid DESC",
+    )?;
+    let rows = stmt.query_map(params![user_id], |row| {
+        Ok(VaultItemRecord {
+            id: row.get(0)?,
+            user_id: row.get(1)?,
+            media_type: row.get(2)?,
+            encrypted_filename: row.get(3)?,
+            encrypted_original_path: row.get(4)?,
+            vault_blob_uuid: row.get(5)?,
+            original_size_bytes: row.get(6)?,
+            sha256_plaintext_tag: row.get(7)?,
+            locked_at: row.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn get_vault_item_record(
+    conn: &Connection,
+    user_id: &str,
+    item_id: &str,
+) -> Result<Option<VaultItemRecord>> {
+    conn.query_row(
+        "SELECT id, user_id, media_type, encrypted_filename, encrypted_original_path, vault_blob_uuid, original_size_bytes, sha256_plaintext_tag, locked_at
+         FROM vault_items WHERE id = ?1 AND user_id = ?2 LIMIT 1",
+        params![item_id, user_id],
+        |row| {
+            Ok(VaultItemRecord {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                media_type: row.get(2)?,
+                encrypted_filename: row.get(3)?,
+                encrypted_original_path: row.get(4)?,
+                vault_blob_uuid: row.get(5)?,
+                original_size_bytes: row.get(6)?,
+                sha256_plaintext_tag: row.get(7)?,
+                locked_at: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn delete_vault_item_record(conn: &Connection, user_id: &str, item_id: &str) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM vault_items WHERE id = ?1 AND user_id = ?2",
+        params![item_id, user_id],
+    )
+}
+
+pub fn get_storage_stats(conn: &Connection, user_id: &str) -> Result<(i64, i64)> {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(original_size_bytes), 0) FROM vault_items WHERE user_id = ?1",
+        params![user_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+pub fn insert_audit_log(
+    conn: &Connection,
+    user_id: &str,
+    event_type: &str,
+    auth_method_used: &str,
+    confidence_score: Option<f64>,
+    status: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO audit_logs (id, user_id, event_type, auth_method_used, confidence_score, status, timestamp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            generate_hex_id(),
+            user_id,
+            event_type,
+            auth_method_used,
+            confidence_score,
+            status,
+            now_iso_like()
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_audit_log_records(conn: &Connection, user_id: &str) -> Result<Vec<AuditLogRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, event_type, auth_method_used, confidence_score, status, timestamp
+         FROM audit_logs WHERE user_id = ?1 ORDER BY rowid DESC LIMIT 50",
+    )?;
+    let rows = stmt.query_map(params![user_id], |row| {
+        Ok(AuditLogRecord {
+            id: row.get(0)?,
+            event_type: row.get(1)?,
+            auth_method_used: row.get(2)?,
+            confidence_score: row.get(3)?,
+            status: row.get(4)?,
+            timestamp: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn update_auth_policy(conn: &Connection, user_id: &str, policy_mode: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE users SET auth_policy_mode = ?1 WHERE id = ?2",
+        params![policy_mode, user_id],
+    )?;
+    Ok(())
+}
+
+pub fn update_auth_slot(conn: &Connection, user_id: &str, slot: &SealedKeySlot) -> Result<()> {
+    let mut combined_wrapped = Vec::with_capacity(24 + slot.ciphertext.len());
+    combined_wrapped.extend_from_slice(&slot.nonce);
+    combined_wrapped.extend_from_slice(&slot.ciphertext);
+    let now = now_iso_like();
+
+    conn.execute(
+        "UPDATE auth_slots SET wrapped_vmk = ?1, salt_or_iv = ?2, updated_at = ?3
+         WHERE user_id = ?4 AND slot_type = ?5",
+        params![
+            combined_wrapped,
+            &slot.salt[..],
+            now,
+            user_id,
+            slot_type_to_str(slot.slot_type)
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct BehavioralTemplateRecord {
+    pub id: String,
+    pub modality: String,
+    pub encrypted_projection_seed: Vec<u8>,
+    pub encrypted_centroid_vec: Vec<u8>,
+    pub calibration_stats: Vec<u8>,
+    pub version: i64,
+}
+
+pub fn upsert_behavioral_template(
+    conn: &mut Connection,
+    user_id: &str,
+    modality: &str,
+    encrypted_projection_seed: &[u8],
+    encrypted_centroid_vec: &[u8],
+    calibration_stats: &[u8],
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM behavioral_templates WHERE user_id = ?1 AND modality = ?2",
+        params![user_id, modality],
+    )?;
+    tx.execute(
+        "INSERT INTO behavioral_templates (id, user_id, modality, encrypted_projection_seed, encrypted_centroid_vec, calibration_stats, version, enrolled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+        params![
+            generate_hex_id(),
+            user_id,
+            modality,
+            encrypted_projection_seed,
+            encrypted_centroid_vec,
+            calibration_stats,
+            now_iso_like()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn load_behavioral_template(
+    conn: &Connection,
+    user_id: &str,
+    modality: &str,
+) -> Result<Option<BehavioralTemplateRecord>> {
+    conn.query_row(
+        "SELECT id, modality, encrypted_projection_seed, encrypted_centroid_vec, calibration_stats, version
+         FROM behavioral_templates WHERE user_id = ?1 AND modality = ?2 LIMIT 1",
+        params![user_id, modality],
+        |row| {
+            Ok(BehavioralTemplateRecord {
+                id: row.get(0)?,
+                modality: row.get(1)?,
+                encrypted_projection_seed: row.get(2)?,
+                encrypted_centroid_vec: row.get(3)?,
+                calibration_stats: row.get(4)?,
+                version: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub fn list_enrolled_modalities(conn: &Connection, user_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT modality FROM behavioral_templates WHERE user_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}

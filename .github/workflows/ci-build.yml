@@ -1,0 +1,73 @@
+
+name: DrawTune Lock - Windows ARM64 Cloud Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-arm64-build:
+    name: Windows ARM64 - Build and Test
+    runs-on: windows-11-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check dependency security
+        run: npm audit --audit-level=moderate
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify native ARM64 runner
+        shell: pwsh
+        run: |
+          rustc -vV
+          $hostLine = rustc -vV | Select-String '^host:'
+          if ($hostLine.Line -ne 'host: aarch64-pc-windows-msvc') {
+            throw "Expected native Windows ARM64 Rust host."
+          }
+
+      - name: Generate Rust dependency lockfile
+        run: cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
+
+      - name: Save generated Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: drawtune-cargo-lock
+          path: src-tauri/Cargo.lock
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Run native Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target aarch64-pc-windows-msvc
+
+      - name: Build Tauri Windows ARM64 application
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --target aarch64-pc-windows-msvc
+          uploadWorkflowArtifacts: true

@@ -1,0 +1,110 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+@layer base {
+  html,
+  body {
+    background-color: var(--bg-navy-deep);
+    color: var(--text-primary);
+    font-family: var(--font-body);
+    line-height: 1.6;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-heading {
+    font-family: var(--font-heading);
+  }
+
+  .font-body {
+    font-family: var(--font-body);
+  }
+
+  .font-mono-tech {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Dashboard Card: Soft glowing border + restrained elevation on hover */
+.dt-card {
+  background: linear-gradient(180deg, rgba(16, 25, 49, 0.88) 0%, rgba(12, 20, 40, 0.94) 100%);
+  border: 1px solid var(--border-card-glow);
+  box-shadow: var(--glow-card-soft);
+  backdrop-filter: blur(16px);
+  transition:
+    border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dt-card:hover {
+  border-color: var(--border-card-hover);
+  box-shadow: var(--glow-card-hover);
+  transform: translateY(-2px);
+}
+
+/* Primary CTA Button: Subtle purple-blue gradient */
+.dt-btn-primary {
+  background: var(--gradient-primary-btn);
+  color: #F8FAFC;
+  border: 1px solid rgba(139, 92, 246, 0.38);
+  box-shadow: 0 4px 16px rgba(59, 130, 246, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition:
+    filter 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dt-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 6px 22px rgba(99, 102, 241, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.dt-btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Secondary Glass Button */
+.dt-btn-glass {
+  background: rgba(15, 23, 42, 0.72);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  transition:
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dt-btn-glass:hover:not(:disabled) {
+  background: var(--bg-navy-elevated);
+  border-color: rgba(59, 130, 246, 0.36);
+  color: var(--text-primary);
+}
+
+/* Restrained Neon Icon Halo */
+.dt-icon-glow {
+  box-shadow: var(--glow-icon-soft);
+}
+
+/* Subtle navy ambient radial backdrop (static, low-contrast, zero distraction) */
+.dt-navy-backdrop {
+  background-color: var(--bg-navy-deep);
+  background-image:
+    radial-gradient(circle at 15% 12%, rgba(59, 130, 246, 0.08) 0%, transparent 42%),
+    radial-gradient(circle at 85% 18%, rgba(139, 92, 246, 0.07) 0%, transparent 40%),
+    radial-gradient(circle at 50% 95%, rgba(34, 211, 238, 0.05) 0%, transparent 45%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dt-card,
+  .dt-btn-primary,
+  .dt-btn-glass {
+    transition: none !important;
+    transform: none !important;
+  }
+}
