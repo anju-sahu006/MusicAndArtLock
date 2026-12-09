@@ -1474,7 +1474,14 @@ mod tests {
         let mut vault_dir = std::env::temp_dir();
         vault_dir.push(format!("dtv_cmd_integrity_{}", generate_hex_id()));
         let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
-        let enc = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let enc_valid = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let enc_mismatch = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let enc_huge =
+            encrypt_bytes_to_vault_blob(&vault_dir, &vmk, b"oversized-item-placeholder").unwrap();
+        assert_ne!(enc_valid.blob_uuid, enc_mismatch.blob_uuid);
+        assert_ne!(enc_valid.blob_uuid, enc_huge.blob_uuid);
+        assert_ne!(enc_mismatch.blob_uuid, enc_huge.blob_uuid);
+
         let enc_name = encrypt_metadata_string(&vmk, b"DTV1_META_NAME", "secret_photo.png").unwrap();
         let enc_path = encrypt_metadata_string(&vmk, b"DTV1_META_PATH", "secret_photo.png").unwrap();
 
@@ -1487,9 +1494,9 @@ mod tests {
                 media_type: "photo".into(),
                 encrypted_filename: enc_name.clone(),
                 encrypted_original_path: enc_path.clone(),
-                vault_blob_uuid: enc.blob_uuid.clone(),
-                original_size_bytes: enc.original_size_bytes as i64,
-                sha256_plaintext_tag: enc.sha256_plaintext_hex.clone(),
+                vault_blob_uuid: enc_valid.blob_uuid,
+                original_size_bytes: enc_valid.original_size_bytes as i64,
+                sha256_plaintext_tag: enc_valid.sha256_plaintext_hex,
                 locked_at: "1700000000".into(),
             },
         )
@@ -1503,7 +1510,7 @@ mod tests {
         assert_eq!(preview_ok.mime_type, "image/png");
         assert_eq!(preview_ok.bytes, png_bytes);
 
-        // Insert item referencing the same valid .dtv blob but with a mismatched SHA-256 tag
+        // Insert item referencing its own valid .dtv blob with a mismatched SHA-256 tag
         let bad_tag = "0".repeat(64);
         insert_vault_item(
             &conn,
@@ -1513,8 +1520,8 @@ mod tests {
                 media_type: "photo".into(),
                 encrypted_filename: enc_name.clone(),
                 encrypted_original_path: enc_path.clone(),
-                vault_blob_uuid: enc.blob_uuid.clone(),
-                original_size_bytes: enc.original_size_bytes as i64,
+                vault_blob_uuid: enc_mismatch.blob_uuid,
+                original_size_bytes: enc_mismatch.original_size_bytes as i64,
                 sha256_plaintext_tag: bad_tag.clone(),
                 locked_at: "1700000001".into(),
             },
@@ -1552,15 +1559,20 @@ mod tests {
                 media_type: "document".into(),
                 encrypted_filename: enc_name,
                 encrypted_original_path: enc_path,
-                vault_blob_uuid: enc.blob_uuid,
+                vault_blob_uuid: enc_huge.blob_uuid,
                 original_size_bytes: (MAX_DTV_PLAINTEXT_BYTES + 1) as i64,
-                sha256_plaintext_tag: enc.sha256_plaintext_hex,
+                sha256_plaintext_tag: enc_huge.sha256_plaintext_hex,
                 locked_at: "1700000002".into(),
             },
         )
         .unwrap();
-        assert!(export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-huge").is_err());
-        assert!(open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-huge").is_err());
+        let export_huge_err =
+            export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-huge").unwrap_err();
+        assert!(export_huge_err.contains("25 MiB"));
+        let preview_huge_err =
+            open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-huge")
+                .unwrap_err();
+        assert!(preview_huge_err.contains("25 MiB"));
 
         let _ = std::fs::remove_dir_all(&vault_dir);
     }
