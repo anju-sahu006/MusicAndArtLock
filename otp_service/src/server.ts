@@ -5,6 +5,8 @@ const port = Number(process.env.PORT ?? 8787);
 const hmacSecret = process.env.OTP_HMAC_SECRET ?? '';
 const resendApiKey = process.env.RESEND_API_KEY;
 const fromEmail = process.env.OTP_FROM_EMAIL ?? 'DrawTune Lock <security@drawtunelock.local>';
+const isProduction = process.env.NODE_ENV === 'production';
+const allowDevNoEmail = process.env.DEV_ALLOW_NO_EMAIL === 'true';
 
 if (!hmacSecret || hmacSecret.length < 32) {
   throw new Error('Missing or short OTP_HMAC_SECRET environment variable (min 32 chars).');
@@ -14,6 +16,8 @@ const service = new StatelessOtpService({
   hmacSecret,
   resendApiKey,
   fromEmail,
+  isProduction,
+  allowDevNoEmail,
 });
 
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {

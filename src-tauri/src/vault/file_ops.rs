@@ -28,6 +28,8 @@ pub enum FileOpsError {
     FekWrap,
     #[error("Chunk encryption or authentication failed")]
     StreamCipher(#[from] crate::crypto::stream_cipher::StreamCipherError),
+    #[error("File size ({0} bytes) exceeds the {1}-byte JSON-IPC memory safety limit.")]
+    PayloadTooLarge(u64, u64),
 }
 
 pub struct EncryptedImportResult {
@@ -35,6 +37,21 @@ pub struct EncryptedImportResult {
     pub original_size_bytes: usize,
     pub encrypted_size_bytes: u64,
     pub sha256_plaintext_hex: String,
+}
+
+/// Conservative 25 MiB plaintext cap while Tauri IPC transfers byte vectors as JSON
+/// number arrays. Transient memory multiplies ~15-18x across Rust Zeroizing/Vec copies,
+/// serde_json number-array text (~3.6-4x), JS number[] (~8x on 64-bit V8), Uint8Array,
+/// Blob, and WebView2 decoding (~400-500 MiB peak for a 25 MiB file).
+pub const MAX_DTV_PLAINTEXT_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
+const POLY1305_TAG_BYTES: u64 = 16;
+const CHUNK_LEN_PREFIX_BYTES: u64 = 4;
+const CHUNK_OVERHEAD_BYTES: u64 = CHUNK_LEN_PREFIX_BYTES + POLY1305_TAG_BYTES;
+
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    bytes_to_hex(&hasher.finalize())
 }
 
 pub fn generate_hex_id() -> String {
@@ -127,6 +144,14 @@ pub fn encrypt_bytes_to_vault_blob(
     vmk: &Zeroizing<[u8; 32]>,
     plaintext: &[u8],
 ) -> Result<EncryptedImportResult, FileOpsError> {
+    let total_size = plaintext.len() as u64;
+    if total_size > MAX_DTV_PLAINTEXT_BYTES {
+        return Err(FileOpsError::PayloadTooLarge(
+            total_size,
+            MAX_DTV_PLAINTEXT_BYTES,
+        ));
+    }
+
     fs::create_dir_all(vault_dir)?;
 
     let mut file_id = [0u8; 16];
@@ -151,14 +176,11 @@ pub fn encrypt_bytes_to_vault_blob(
         .map_err(|_| FileOpsError::FekWrap)?;
 
     // Plaintext integrity digest
-    let mut hasher = Sha256::new();
-    hasher.update(plaintext);
-    let sha256_plaintext_hex = bytes_to_hex(&hasher.finalize());
+    let sha256_plaintext_hex = compute_sha256_hex(plaintext);
 
     let tmp_path = vault_dir.join(format!("{blob_uuid}.dtv.tmp"));
     let final_path = vault_dir.join(format!("{blob_uuid}.dtv"));
 
-    let total_size = plaintext.len() as u64;
     let chunks: Vec<&[u8]> = if plaintext.is_empty() {
         vec![&[][..]]
     } else {
@@ -195,35 +217,103 @@ pub fn encrypt_bytes_to_vault_blob(
     })
 }
 
-/// Decrypts `<vault_dir>/<blob_uuid>.dtv` strictly in RAM inside a Zeroizing buffer.
+/// Decrypts `<vault_dir>/<blob_uuid>.dtv` strictly in RAM inside a Zeroizing buffer
+/// after validating container framing, sizes, and chunk counts before allocation.
 pub fn decrypt_vault_blob_to_bytes(
     vault_dir: &Path,
     vmk: &Zeroizing<[u8; 32]>,
     blob_uuid: &str,
 ) -> Result<Zeroizing<Vec<u8>>, FileOpsError> {
     let path = safe_blob_path(vault_dir, blob_uuid)?;
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
+    let actual_len = file.metadata()?.len();
+    decrypt_reader_to_bytes_with_len(file, Some(actual_len), vmk)
+}
 
+pub fn decrypt_reader_to_bytes<R: Read>(
+    reader: R,
+    vmk: &Zeroizing<[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, FileOpsError> {
+    decrypt_reader_to_bytes_with_len(reader, None, vmk)
+}
+
+/// Core reader-based DTV1 decryptor validating all header invariants prior to allocation.
+pub fn decrypt_reader_to_bytes_with_len<R: Read>(
+    mut reader: R,
+    actual_file_len: Option<u64>,
+    vmk: &Zeroizing<[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, FileOpsError> {
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)?;
+    reader
+        .read_exact(&mut magic)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
     if &magic != DTV_MAGIC {
         return Err(FileOpsError::InvalidContainer);
     }
 
     let mut file_id = [0u8; 16];
-    file.read_exact(&mut file_id)?;
+    reader
+        .read_exact(&mut file_id)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
 
     let mut fek_nonce = [0u8; 24];
-    file.read_exact(&mut fek_nonce)?;
+    reader
+        .read_exact(&mut fek_nonce)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
 
     let mut len_buf = [0u8; 4];
-    file.read_exact(&mut len_buf)?;
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
     let wrapped_fek_len = u32::from_le_bytes(len_buf) as usize;
-    if wrapped_fek_len > 256 {
+    if wrapped_fek_len != 32 + POLY1305_TAG_BYTES as usize {
         return Err(FileOpsError::InvalidContainer);
     }
     let mut wrapped_fek = vec![0u8; wrapped_fek_len];
-    file.read_exact(&mut wrapped_fek)?;
+    reader
+        .read_exact(&mut wrapped_fek)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
+
+    let mut u64_buf = [0u8; 8];
+    reader
+        .read_exact(&mut u64_buf)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
+    let total_size_u64 = u64::from_le_bytes(u64_buf);
+    if total_size_u64 > MAX_DTV_PLAINTEXT_BYTES {
+        return Err(FileOpsError::InvalidContainer);
+    }
+    let total_size =
+        usize::try_from(total_size_u64).map_err(|_| FileOpsError::InvalidContainer)?;
+
+    reader
+        .read_exact(&mut u64_buf)
+        .map_err(|_| FileOpsError::InvalidContainer)?;
+    let chunk_count = u64::from_le_bytes(u64_buf);
+
+    let expected_chunks = if total_size_u64 == 0 {
+        1
+    } else {
+        total_size_u64.div_ceil(CHUNK_SIZE_BYTES as u64)
+    };
+    if chunk_count != expected_chunks {
+        return Err(FileOpsError::InvalidContainer);
+    }
+
+    // Verify framing arithmetic cannot overflow before allocating any plaintext buffer
+    let header_bytes = 4u64 + 16 + 24 + 4 + (wrapped_fek_len as u64) + 8 + 8;
+    let total_chunk_overhead = chunk_count
+        .checked_mul(CHUNK_OVERHEAD_BYTES)
+        .ok_or(FileOpsError::InvalidContainer)?;
+    let expected_container_len = header_bytes
+        .checked_add(total_size_u64)
+        .and_then(|v| v.checked_add(total_chunk_overhead))
+        .ok_or(FileOpsError::InvalidContainer)?;
+
+    if let Some(actual_len) = actual_file_len {
+        if actual_len != expected_container_len {
+            return Err(FileOpsError::InvalidContainer);
+        }
+    }
 
     let cipher = XChaCha20Poly1305::new(vmk.as_ref().into());
     let fek_plain = cipher
@@ -242,27 +332,45 @@ pub fn decrypt_vault_blob_to_bytes(
     let mut fek = Zeroizing::new([0u8; 32]);
     fek.copy_from_slice(&fek_plain);
 
-    let mut u64_buf = [0u8; 8];
-    file.read_exact(&mut u64_buf)?;
-    let total_size = u64::from_le_bytes(u64_buf) as usize;
-
-    file.read_exact(&mut u64_buf)?;
-    let chunk_count = u64::from_le_bytes(u64_buf);
-
     let mut result = Zeroizing::new(Vec::with_capacity(total_size));
     for idx in 0..chunk_count {
-        file.read_exact(&mut len_buf)?;
+        reader
+            .read_exact(&mut len_buf)
+            .map_err(|_| FileOpsError::InvalidContainer)?;
         let ct_len = u32::from_le_bytes(len_buf) as usize;
-        if ct_len > CHUNK_SIZE_BYTES + 128 {
+
+        let expected_pt_len = if total_size == 0 {
+            0
+        } else if idx + 1 < chunk_count {
+            CHUNK_SIZE_BYTES
+        } else {
+            let rem = total_size % CHUNK_SIZE_BYTES;
+            if rem == 0 {
+                CHUNK_SIZE_BYTES
+            } else {
+                rem
+            }
+        };
+        let expected_ct_len = expected_pt_len + POLY1305_TAG_BYTES as usize;
+        if ct_len != expected_ct_len {
             return Err(FileOpsError::InvalidContainer);
         }
+
         let mut ct = vec![0u8; ct_len];
-        file.read_exact(&mut ct)?;
+        reader
+            .read_exact(&mut ct)
+            .map_err(|_| FileOpsError::InvalidContainer)?;
         let chunk_pt = decrypt_chunk(&fek, &file_id, idx, &ct)?;
         result.extend_from_slice(&chunk_pt);
     }
 
     if result.len() != total_size {
+        return Err(FileOpsError::InvalidContainer);
+    }
+
+    // Reject any trailing unexpected bytes after the final authenticated chunk
+    let mut trailing = [0u8; 1];
+    if reader.read(&mut trailing)? != 0 {
         return Err(FileOpsError::InvalidContainer);
     }
 
@@ -320,6 +428,114 @@ pub fn detect_safe_viewer_mime(filename: &str, bytes: &[u8]) -> Option<&'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn build_valid_dtv_bytes(vmk: &Zeroizing<[u8; 32]>, plaintext: &[u8]) -> Vec<u8> {
+        let mut tmp_dir = std::env::temp_dir();
+        tmp_dir.push(format!("dtv_test_{}", generate_hex_id()));
+        let res = encrypt_bytes_to_vault_blob(&tmp_dir, vmk, plaintext).unwrap();
+        let blob_path = safe_blob_path(&tmp_dir, &res.blob_uuid).unwrap();
+        let bytes = fs::read(&blob_path).unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        bytes
+    }
+
+    fn header_offsets(dtv_bytes: &[u8]) -> (usize, usize) {
+        // magic(4) + file_id(16) + fek_nonce(24) + wrapped_fek_len(4)
+        let wrapped_len = u32::from_le_bytes(dtv_bytes[44..48].try_into().unwrap()) as usize;
+        let total_size_off = 48 + wrapped_len;
+        let chunk_count_off = total_size_off + 8;
+        (total_size_off, chunk_count_off)
+    }
+
+    #[test]
+    fn roundtrips_valid_dtv_container() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let msg = b"Authenticated DTV1 payload";
+        let container = build_valid_dtv_bytes(&vmk, msg);
+        let decrypted = decrypt_reader_to_bytes(Cursor::new(container), &vmk).unwrap();
+        assert_eq!(decrypted.as_slice(), msg);
+    }
+
+    #[test]
+    fn rejects_invalid_header_magic() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello");
+        container[0..4].copy_from_slice(b"BAD!");
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
+
+    #[test]
+    fn rejects_u64_max_total_size_without_allocating() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello");
+        let (total_size_off, _) = header_offsets(&container);
+        container[total_size_off..total_size_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_declared_file_size() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello");
+        let (total_size_off, _) = header_offsets(&container);
+        let over = MAX_DTV_PLAINTEXT_BYTES + 1;
+        container[total_size_off..total_size_off + 8].copy_from_slice(&over.to_le_bytes());
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+
+        // Also test size <= MAX_DTV_PLAINTEXT_BYTES but larger than actual container bytes
+        let mut container2 = build_valid_dtv_bytes(&vmk, b"hello");
+        let len2 = container2.len() as u64;
+        container2[total_size_off..total_size_off + 8]
+            .copy_from_slice(&(10u64 * 1024 * 1024).to_le_bytes());
+        assert!(matches!(
+            decrypt_reader_to_bytes_with_len(Cursor::new(container2), Some(len2), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
+
+    #[test]
+    fn rejects_inconsistent_chunk_count() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello");
+        let (_, chunk_count_off) = header_offsets(&container);
+        container[chunk_count_off..chunk_count_off + 8].copy_from_slice(&2u64.to_le_bytes());
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_ciphertext() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello world");
+        container.pop();
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
+
+    #[test]
+    fn rejects_trailing_unexpected_bytes() {
+        let vmk = Zeroizing::new([0x33u8; 32]);
+        let mut container = build_valid_dtv_bytes(&vmk, b"hello world");
+        container.extend_from_slice(b"EXTRA_TRAILING_BYTES");
+        assert!(matches!(
+            decrypt_reader_to_bytes(Cursor::new(container), &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+    }
 
     #[test]
     fn rejects_path_traversal_blob_uuids() {

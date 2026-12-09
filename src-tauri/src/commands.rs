@@ -1,6 +1,7 @@
 use rand::RngCore;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
@@ -22,8 +23,9 @@ use crate::vault::db::{
     update_auth_slot, upsert_behavioral_template, VaultItemRecord,
 };
 use crate::vault::file_ops::{
-    decrypt_metadata_string, decrypt_vault_blob_to_bytes, detect_safe_viewer_mime,
-    encrypt_bytes_to_vault_blob, encrypt_metadata_string, generate_hex_id, remove_vault_blob,
+    compute_sha256_hex, decrypt_metadata_string, decrypt_vault_blob_to_bytes,
+    detect_safe_viewer_mime, encrypt_bytes_to_vault_blob, encrypt_metadata_string,
+    generate_hex_id, remove_vault_blob, MAX_DTV_PLAINTEXT_BYTES,
 };
 
 const RECOVERY_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -217,13 +219,50 @@ pub fn generate_recovery_key() -> RecoveryKeyBundleResponse {
     }
 }
 
-#[tauri::command]
-pub fn get_vault_state(
-    app: AppHandle,
-    state: State<'_, VaultRuntimeState>,
+fn ensure_within_ipc_file_limit(size_bytes: u64, operation: &str) -> Result<(), String> {
+    if size_bytes > MAX_DTV_PLAINTEXT_BYTES {
+        return Err(format!(
+            "Cannot {operation}: file ({size_bytes} bytes) exceeds the 25 MiB ({MAX_DTV_PLAINTEXT_BYTES}-byte) in-memory JSON IPC safety limit. Existing encrypted vault data remains untouched."
+        ));
+    }
+    Ok(())
+}
+
+fn establish_runtime_session(
+    state: &VaultRuntimeState,
+    vmk: Zeroizing<[u8; 32]>,
+    user_id: String,
+) -> Result<(), String> {
+    {
+        let mut active_vmk = state
+            .active_vmk
+            .lock()
+            .map_err(|_| "Session mutex poisoned".to_string())?;
+        *active_vmk = Some(vmk);
+    }
+    {
+        let mut active_uid = state
+            .active_user_id
+            .lock()
+            .map_err(|_| "User mutex poisoned".to_string())?;
+        *active_uid = Some(user_id);
+    }
+    // Always invalidate any earlier OTP reset proof when starting or unlocking a session
+    {
+        let mut otp_guard = state
+            .verified_otp_reset
+            .lock()
+            .map_err(|_| "OTP state mutex poisoned".to_string())?;
+        *otp_guard = None;
+    }
+    Ok(())
+}
+
+fn get_vault_state_with_conn(
+    conn: &Connection,
+    state: &VaultRuntimeState,
 ) -> Result<VaultStateResponse, String> {
-    let conn = open_db_with_sealed_key(&app)?;
-    let user_opt = load_primary_user(&conn).map_err(|e| e.to_string())?;
+    let user_opt = load_primary_user(conn).map_err(|e| e.to_string())?;
 
     let is_unlocked = state
         .active_vmk
@@ -256,9 +295,9 @@ pub fn get_vault_state(
         });
     };
 
-    let slots = load_enabled_slot_types(&conn, &user.id).map_err(|e| e.to_string())?;
+    let slots = load_enabled_slot_types(conn, &user.id).map_err(|e| e.to_string())?;
     let (item_count, total_encrypted_bytes) =
-        get_storage_stats(&conn, &user.id).map_err(|e| e.to_string())?;
+        get_storage_stats(conn, &user.id).map_err(|e| e.to_string())?;
 
     let has_pw = slots.iter().any(|s| s == "MASTER_PASSWORD");
     let has_hw = slots.iter().any(|s| s == "HARDWARE_BEHAVIORAL");
@@ -303,6 +342,15 @@ pub fn get_vault_state(
             runtime_mode: "tauri-native",
         },
     })
+}
+
+#[tauri::command]
+pub fn get_vault_state(
+    app: AppHandle,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<VaultStateResponse, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    get_vault_state_with_conn(&conn, &state)
 }
 
 #[tauri::command]
@@ -396,33 +444,18 @@ pub fn initialize_zero_knowledge_account(
     )
     .map_err(|e| e.to_string())?;
 
-    {
-        let mut active_vmk = state
-            .active_vmk
-            .lock()
-            .map_err(|_| "Session mutex poisoned".to_string())?;
-        *active_vmk = Some(vmk);
-    }
-    {
-        let mut active_uid = state
-            .active_user_id
-            .lock()
-            .map_err(|_| "User mutex poisoned".to_string())?;
-        *active_uid = Some(user_id);
-    }
+    establish_runtime_session(&state, vmk, user_id)?;
 
     get_vault_state(app, state)
 }
 
-#[tauri::command]
-pub fn unlock_vault_with_credential(
-    app: AppHandle,
+pub fn unlock_credential_with_conn(
+    conn: &Connection,
     payload: UnlockCredentialPayload,
-    state: State<'_, VaultRuntimeState>,
+    state: &VaultRuntimeState,
 ) -> Result<VaultStateResponse, String> {
     let secret = Zeroizing::new(payload.secret);
-    let conn = open_db_with_sealed_key(&app)?;
-    let user = load_primary_user(&conn)
+    let user = load_primary_user(conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No local vault initialized yet.".to_string())?;
 
@@ -445,7 +478,7 @@ pub fn unlock_vault_with_credential(
         _ => return Err("Unsupported credential method.".into()),
     };
 
-    let slot = load_slot_by_type(&conn, &user.id, slot_type)
+    let slot = load_slot_by_type(conn, &user.id, slot_type)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{method_label} slot is not enabled."))?;
 
@@ -467,31 +500,18 @@ pub fn unlock_vault_with_credential(
 
     match unwrap_vmk(&slot, &kek) {
         Ok(vmk) => {
-            reset_failed_attempts(&conn, &user.id).map_err(|e| e.to_string())?;
-            insert_audit_log(&conn, &user.id, "Vault Unlocked", method_label, None, "verified")
+            reset_failed_attempts(conn, &user.id).map_err(|e| e.to_string())?;
+            insert_audit_log(conn, &user.id, "Vault Unlocked", method_label, None, "verified")
                 .map_err(|e| e.to_string())?;
 
-            {
-                let mut active = state
-                    .active_vmk
-                    .lock()
-                    .map_err(|_| "Session mutex poisoned".to_string())?;
-                *active = Some(vmk);
-            }
-            {
-                let mut uid = state
-                    .active_user_id
-                    .lock()
-                    .map_err(|_| "User mutex poisoned".to_string())?;
-                *uid = Some(user.id);
-            }
-            get_vault_state(app, state)
+            establish_runtime_session(state, vmk, user.id)?;
+            get_vault_state_with_conn(conn, state)
         }
         Err(_) => {
             let (attempts, locked_until) =
-                record_failed_attempt(&conn, &user.id).map_err(|e| e.to_string())?;
+                record_failed_attempt(conn, &user.id).map_err(|e| e.to_string())?;
             insert_audit_log(
-                &conn,
+                conn,
                 &user.id,
                 "Failed Unlock Attempt",
                 method_label,
@@ -512,22 +532,51 @@ pub fn unlock_vault_with_credential(
 }
 
 #[tauri::command]
+pub fn unlock_vault_with_credential(
+    app: AppHandle,
+    payload: UnlockCredentialPayload,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<VaultStateResponse, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    unlock_credential_with_conn(&conn, payload, &state)
+}
+
+pub fn clear_runtime_session_state(state: &VaultRuntimeState) -> Result<Option<String>, String> {
+    let mut poisoned = false;
+    match state.active_vmk.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => {
+            *err.into_inner() = None;
+            poisoned = true;
+        }
+    }
+    match state.verified_otp_reset.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => {
+            *err.into_inner() = None;
+            poisoned = true;
+        }
+    }
+    let user_id_opt = match state.active_user_id.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(err) => {
+            let uid = err.into_inner().take();
+            poisoned = true;
+            uid
+        }
+    };
+    if poisoned {
+        return Err("Runtime session lock state was poisoned; sensitive session buffers cleared.".into());
+    }
+    Ok(user_id_opt)
+}
+
+#[tauri::command]
 pub fn lock_vault_session(
     app: AppHandle,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<(), String> {
-    {
-        let mut active = state
-            .active_vmk
-            .lock()
-            .map_err(|_| "Session mutex poisoned".to_string())?;
-        *active = None;
-    }
-    let user_id_opt = state
-        .active_user_id
-        .lock()
-        .map_err(|_| "User mutex poisoned".to_string())?
-        .take();
+    let user_id_opt = clear_runtime_session_state(&state)?;
 
     if let Some(uid) = user_id_opt {
         if let Ok(conn) = open_db_with_sealed_key(&app) {
@@ -552,6 +601,9 @@ pub fn import_files_to_vault(
 ) -> Result<Vec<VaultItemDto>, String> {
     if files.is_empty() {
         return Err("No files provided for encryption.".into());
+    }
+    for f in &files {
+        ensure_within_ipc_file_limit(f.bytes.len() as u64, "import file")?;
     }
 
     let vmk = state
@@ -643,35 +695,65 @@ pub fn list_vault_items(
     Ok(items)
 }
 
-#[tauri::command]
-pub fn export_vault_item(
-    app: AppHandle,
-    item_id: String,
-    state: State<'_, VaultRuntimeState>,
-) -> Result<Vec<u8>, String> {
-    let vmk = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .as_ref()
-        .ok_or_else(|| "Vault is locked.".to_string())?
-        .clone();
+pub fn verify_plaintext_sha256(plaintext: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 {
+        return Err("Stored file integrity digest is invalid.".into());
+    }
+    let actual = compute_sha256_hex(plaintext);
+    if actual.len() != expected.len() {
+        return Err("File integrity verification failed.".into());
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in actual.bytes().zip(expected.bytes()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(
+            "File integrity verification failed: decrypted digest does not match vault record."
+                .into(),
+        );
+    }
+    Ok(())
+}
 
-    let conn = open_db_with_sealed_key(&app)?;
-    let user = load_primary_user(&conn)
+pub fn export_vault_item_with_deps(
+    state: &VaultRuntimeState,
+    conn: &Connection,
+    vault_dir: &Path,
+    item_id: &str,
+) -> Result<Vec<u8>, String> {
+    let vmk = require_unlocked_vmk(state)?;
+
+    let user = load_primary_user(conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
 
-    let rec = get_vault_item_record(&conn, &user.id, &item_id)
+    let rec = get_vault_item_record(conn, &user.id, item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault item not found.".to_string())?;
 
-    let (_, _, vault_dir) = app_paths(&app)?;
-    let decrypted = decrypt_vault_blob_to_bytes(&vault_dir, &vmk, &rec.vault_blob_uuid)
+    let expected_size = u64::try_from(rec.original_size_bytes)
+        .map_err(|_| "Corrupted vault item size metadata.".to_string())?;
+    ensure_within_ipc_file_limit(expected_size, "export file")?;
+
+    let decrypted = decrypt_vault_blob_to_bytes(vault_dir, &vmk, &rec.vault_blob_uuid)
         .map_err(|e| e.to_string())?;
 
+    if let Err(err) = verify_plaintext_sha256(&decrypted, &rec.sha256_plaintext_tag) {
+        let _ = insert_audit_log(
+            conn,
+            &user.id,
+            "Plaintext Integrity Check Failed",
+            "SHA-256 Digest Mismatch",
+            None,
+            "blocked",
+        );
+        return Err(err);
+    }
+
     let _ = insert_audit_log(
-        &conn,
+        conn,
         &user.id,
         "Vault Item Decrypted",
         "XChaCha20-Poly1305",
@@ -680,6 +762,17 @@ pub fn export_vault_item(
     );
 
     Ok(decrypted.to_vec())
+}
+
+#[tauri::command]
+pub fn export_vault_item(
+    app: AppHandle,
+    item_id: String,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<Vec<u8>, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    let (_, _, vault_dir) = app_paths(&app)?;
+    export_vault_item_with_deps(&state, &conn, &vault_dir, &item_id)
 }
 
 #[tauri::command]
@@ -954,20 +1047,7 @@ pub fn unlock_vault_with_behavioral(
                 "verified",
             );
 
-            {
-                let mut active = state
-                    .active_vmk
-                    .lock()
-                    .map_err(|_| "Session mutex poisoned".to_string())?;
-                *active = Some(vmk);
-            }
-            {
-                let mut uid = state
-                    .active_user_id
-                    .lock()
-                    .map_err(|_| "User mutex poisoned".to_string())?;
-                *uid = Some(user.id);
-            }
+            establish_runtime_session(&state, vmk, user.id)?;
 
             let vault_state = get_vault_state(app, state)?;
             Ok(BehavioralUnlockResponse {
@@ -1186,34 +1266,46 @@ fn require_unlocked_vmk(state: &VaultRuntimeState) -> Result<Zeroizing<[u8; 32]>
         .ok_or_else(|| "Vault is locked. Viewer access denied.".to_string())
 }
 
-/// Decrypts an authorized protected image or PDF strictly in RAM without writing
-/// temporary or public files. Access is immediately denied once the vault locks.
-#[tauri::command]
-pub fn open_protected_media_preview(
-    app: AppHandle,
-    item_id: String,
-    state: State<'_, VaultRuntimeState>,
+pub fn open_protected_media_preview_with_deps(
+    state: &VaultRuntimeState,
+    conn: &Connection,
+    vault_dir: &Path,
+    item_id: &str,
 ) -> Result<ProtectedMediaPreviewDto, String> {
-    let vmk = require_unlocked_vmk(&state)?;
-    let conn = open_db_with_sealed_key(&app)?;
-    let user = load_primary_user(&conn)
+    let vmk = require_unlocked_vmk(state)?;
+    let user = load_primary_user(conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
 
-    let rec = get_vault_item_record(&conn, &user.id, &item_id)
+    let rec = get_vault_item_record(conn, &user.id, item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Protected item not found or unauthorized.".to_string())?;
+
+    let expected_size = u64::try_from(rec.original_size_bytes)
+        .map_err(|_| "Corrupted vault item size metadata.".to_string())?;
+    ensure_within_ipc_file_limit(expected_size, "preview file")?;
 
     let filename = decrypt_metadata_string(&vmk, b"DTV1_META_NAME", &rec.encrypted_filename)
         .unwrap_or_else(|_| "protected_item".to_string());
 
-    let (_, _, vault_dir) = app_paths(&app)?;
-    let decrypted = decrypt_vault_blob_to_bytes(&vault_dir, &vmk, &rec.vault_blob_uuid)
+    let decrypted = decrypt_vault_blob_to_bytes(vault_dir, &vmk, &rec.vault_blob_uuid)
         .map_err(|e| e.to_string())?;
+
+    if let Err(err) = verify_plaintext_sha256(&decrypted, &rec.sha256_plaintext_tag) {
+        let _ = insert_audit_log(
+            conn,
+            &user.id,
+            "Preview Integrity Check Failed",
+            "SHA-256 Digest Mismatch",
+            None,
+            "blocked",
+        );
+        return Err(err);
+    }
 
     let mime_opt = detect_safe_viewer_mime(&filename, &decrypted);
     let _ = insert_audit_log(
-        &conn,
+        conn,
         &user.id,
         "In-App Media Preview Opened",
         mime_opt.unwrap_or("unsupported"),
@@ -1239,6 +1331,19 @@ pub fn open_protected_media_preview(
     }
 }
 
+/// Decrypts an authorized protected image or PDF strictly in RAM without writing
+/// temporary or public files. Access is immediately denied once the vault locks.
+#[tauri::command]
+pub fn open_protected_media_preview(
+    app: AppHandle,
+    item_id: String,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<ProtectedMediaPreviewDto, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    let (_, _, vault_dir) = app_paths(&app)?;
+    open_protected_media_preview_with_deps(&state, &conn, &vault_dir, &item_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1260,5 +1365,203 @@ mod tests {
             *active = None;
         }
         assert!(require_unlocked_vmk(&state).is_err());
+    }
+
+    #[test]
+    fn plaintext_sha256_verification_accepts_valid_and_rejects_mismatch() {
+        let payload = b"Sensitive financial statement bytes";
+        let valid_digest = compute_sha256_hex(payload);
+        assert!(verify_plaintext_sha256(payload, &valid_digest).is_ok());
+
+        let tampered_payload = b"Sensitive financial statement byteX";
+        assert!(verify_plaintext_sha256(tampered_payload, &valid_digest).is_err());
+        assert!(verify_plaintext_sha256(payload, "short_invalid_digest").is_err());
+    }
+
+    #[test]
+    fn clear_runtime_session_state_wipes_vmk_user_and_pending_otp() {
+        let state = VaultRuntimeState::default();
+        {
+            *state.active_vmk.lock().unwrap() = Some(generate_vmk());
+            *state.active_user_id.lock().unwrap() = Some("user-123".into());
+            *state.verified_otp_reset.lock().unwrap() =
+                Some(("maya@studio.local".into(), now_unix_secs() + 300));
+        }
+
+        let cleared_uid = clear_runtime_session_state(&state).unwrap();
+        assert_eq!(cleared_uid.as_deref(), Some("user-123"));
+        assert!(state.active_vmk.lock().unwrap().is_none());
+        assert!(state.active_user_id.lock().unwrap().is_none());
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_otp_reset_proof_is_cleared_on_session_init_and_credential_unlock() {
+        let mut conn = open_encrypted_vault_db(
+            ":memory:",
+            "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'",
+        )
+        .unwrap();
+        let vmk = generate_vmk();
+        let pw_salt = generate_salt();
+        let pw_kek = derive_key_argon2id(b"StrongVaultPass#2026", &pw_salt).unwrap();
+        let slot = wrap_vmk(SlotType::MasterPassword, &pw_kek, pw_salt, &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "both:tap_rhythm",
+            &[slot],
+        )
+        .unwrap();
+
+        let state = VaultRuntimeState::default();
+        // Seed stale verified OTP proof from an earlier incomplete recovery flow
+        {
+            *state.verified_otp_reset.lock().unwrap() =
+                Some(("maya@studio.local".into(), now_unix_secs() + 300));
+        }
+
+        // Establishing a new account/behavioral session must wipe stale OTP proof
+        establish_runtime_session(&state, vmk.clone(), uid.clone()).unwrap();
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+
+        // Seed stale proof again, lock, and unlock via credential command helper
+        clear_runtime_session_state(&state).unwrap();
+        {
+            *state.verified_otp_reset.lock().unwrap() =
+                Some(("maya@studio.local".into(), now_unix_secs() + 300));
+        }
+
+        let resp = unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "StrongVaultPass#2026".into(),
+            },
+            &state,
+        )
+        .unwrap();
+        assert!(resp.is_unlocked);
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn export_and_preview_commands_enforce_sha256_integrity_and_size_limit_before_returning_plaintext() {
+        let mut conn = open_encrypted_vault_db(
+            ":memory:",
+            "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'",
+        )
+        .unwrap();
+        let vmk = generate_vmk();
+        let pw_salt = generate_salt();
+        let pw_kek = derive_key_argon2id(b"StrongVaultPass#2026", &pw_salt).unwrap();
+        let slot = wrap_vmk(SlotType::MasterPassword, &pw_kek, pw_salt, &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "both:tap_rhythm",
+            &[slot],
+        )
+        .unwrap();
+
+        let state = VaultRuntimeState::default();
+        establish_runtime_session(&state, vmk.clone(), uid.clone()).unwrap();
+
+        let mut vault_dir = std::env::temp_dir();
+        vault_dir.push(format!("dtv_cmd_integrity_{}", generate_hex_id()));
+        let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let enc = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let enc_name = encrypt_metadata_string(&vmk, b"DTV1_META_NAME", "secret_photo.png").unwrap();
+        let enc_path = encrypt_metadata_string(&vmk, b"DTV1_META_PATH", "secret_photo.png").unwrap();
+
+        // Insert valid item first
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-valid".into(),
+                user_id: uid.clone(),
+                media_type: "photo".into(),
+                encrypted_filename: enc_name.clone(),
+                encrypted_original_path: enc_path.clone(),
+                vault_blob_uuid: enc.blob_uuid.clone(),
+                original_size_bytes: enc.original_size_bytes as i64,
+                sha256_plaintext_tag: enc.sha256_plaintext_hex.clone(),
+                locked_at: "1700000000".into(),
+            },
+        )
+        .unwrap();
+
+        let exported_ok = export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-valid").unwrap();
+        assert_eq!(exported_ok, png_bytes);
+        let preview_ok =
+            open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-valid").unwrap();
+        assert!(preview_ok.supported);
+        assert_eq!(preview_ok.mime_type, "image/png");
+        assert_eq!(preview_ok.bytes, png_bytes);
+
+        // Insert item referencing the same valid .dtv blob but with a mismatched SHA-256 tag
+        let bad_tag = "0".repeat(64);
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-mismatch".into(),
+                user_id: uid.clone(),
+                media_type: "photo".into(),
+                encrypted_filename: enc_name.clone(),
+                encrypted_original_path: enc_path.clone(),
+                vault_blob_uuid: enc.blob_uuid.clone(),
+                original_size_bytes: enc.original_size_bytes as i64,
+                sha256_plaintext_tag: bad_tag.clone(),
+                locked_at: "1700000001".into(),
+            },
+        )
+        .unwrap();
+
+        let export_err =
+            export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-mismatch").unwrap_err();
+        assert!(export_err.contains("integrity verification failed"));
+        let preview_err =
+            open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-mismatch")
+                .unwrap_err();
+        assert!(preview_err.contains("integrity verification failed"));
+
+        // Verify audit logs recorded blocked events without leaking plaintext, filename, or digest
+        let logs = list_audit_log_records(&conn, &uid).unwrap();
+        assert!(logs.iter().any(|l| {
+            l.event_type == "Plaintext Integrity Check Failed" && l.status == "blocked"
+        }));
+        assert!(logs.iter().any(|l| {
+            l.event_type == "Preview Integrity Check Failed" && l.status == "blocked"
+        }));
+        for log in &logs {
+            assert!(!log.event_type.contains("secret_photo.png"));
+            assert!(!log.auth_method_used.contains("secret_photo.png"));
+            assert!(!log.auth_method_used.contains(&bad_tag));
+        }
+
+        // Oversized metadata must fail before decrypting blob
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-huge".into(),
+                user_id: uid,
+                media_type: "document".into(),
+                encrypted_filename: enc_name,
+                encrypted_original_path: enc_path,
+                vault_blob_uuid: enc.blob_uuid,
+                original_size_bytes: (MAX_DTV_PLAINTEXT_BYTES + 1) as i64,
+                sha256_plaintext_tag: enc.sha256_plaintext_hex,
+                locked_at: "1700000002".into(),
+            },
+        )
+        .unwrap();
+        assert!(export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-huge").is_err());
+        assert!(open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-huge").is_err());
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 }

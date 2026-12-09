@@ -12,7 +12,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { SecureMediaViewer } from '@/components/vault/SecureMediaViewer';
-import { exportVaultItemBytes } from '@/services/tauriIpc';
+import {
+  exportVaultItemBytes,
+  MAX_SAFE_VAULT_FILE_BYTES,
+} from '@/services/tauriIpc';
 import { useAppStore } from '@/stores/appStore';
 
 interface VaultExplorerProps {
@@ -21,7 +24,16 @@ interface VaultExplorerProps {
 }
 
 export function VaultExplorer({ filter, title }: VaultExplorerProps) {
-  const { items, stealthBlur, isBusy, removeItem, navigateTo, setAura } = useAppStore();
+  const {
+    items,
+    stealthBlur,
+    isBusy,
+    isVaultUnlocked,
+    lockConfirmationFailed,
+    removeItem,
+    navigateTo,
+    setAura,
+  } = useAppStore();
   const [localError, setLocalError] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [previewItemId, setPreviewItemId] = useState<string | null>(null);
@@ -39,7 +51,20 @@ export function VaultExplorer({ filter, title }: VaultExplorerProps) {
       )
     : categoryItems;
 
-  const handleExport = async (itemId: string, filename: string) => {
+  const handleExport = async (itemId: string, filename: string, sizeBytes: number) => {
+    if (!isVaultUnlocked || lockConfirmationFailed) {
+      setLocalError(
+        'Protected operations are disabled until backend lock state is confirmed.',
+      );
+      return;
+    }
+    if (sizeBytes > MAX_SAFE_VAULT_FILE_BYTES) {
+      const msg =
+        'Item exceeds the 25 MiB in-memory JSON IPC safety limit for export. Existing encrypted vault data remains untouched.';
+      setLocalError(msg);
+      setAura('retry', msg);
+      return;
+    }
     setLocalError(null);
     setExportingId(itemId);
     try {
@@ -151,7 +176,7 @@ export function VaultExplorer({ filter, title }: VaultExplorerProps) {
               <button
                 type="button"
                 disabled={isBusy || exportingId === item.id}
-                onClick={() => void handleExport(item.id, item.name)}
+                onClick={() => void handleExport(item.id, item.name, item.sizeBytes)}
                 aria-label={`Decrypt ${item.name}`}
                 className="dt-btn-glass inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-[12px] font-medium disabled:opacity-60"
               >

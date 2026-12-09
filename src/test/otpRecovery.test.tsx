@@ -106,6 +106,80 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
     expect(rateLimited.status).toBe(429);
   });
 
+  it('requires RESEND_API_KEY in production and handles Resend delivery failure without leaking keys', async () => {
+    expect(
+      () =>
+        new StatelessOtpService({
+          hmacSecret: secret,
+          fromEmail: 'DrawTune <security@example.com>',
+          isProduction: true,
+        }),
+    ).toThrow(/RESEND_API_KEY is required/i);
+
+    expect(
+      () =>
+        new StatelessOtpService({
+          hmacSecret: secret,
+          fromEmail: 'DrawTune <security@example.com>',
+          isProduction: false,
+        }),
+    ).toThrow(/RESEND_API_KEY is missing/i);
+
+    // Explicit dev-mode opt-in still works safely
+    const devService = new StatelessOtpService({
+      hmacSecret: secret,
+      fromEmail: 'DrawTune <security@example.com>',
+      isProduction: false,
+      allowDevNoEmail: true,
+    });
+    const devRes = await devService.requestOtp('dev@example.com', '127.0.0.1');
+    expect(devRes.accepted).toBe(true);
+
+    // Resend API outage returns controlled 502 without leaking secrets
+    const failingFetch = vi.fn(async () => new Response('upstream error', { status: 500 })) as unknown as typeof fetch;
+    const prodService = new StatelessOtpService({
+      hmacSecret: secret,
+      resendApiKey: 're_secret_prod_key_999',
+      fromEmail: 'DrawTune <security@example.com>',
+      isProduction: true,
+      fetchImpl: failingFetch,
+    });
+    const failRes = await prodService.requestOtp('user@example.com', '127.0.0.1');
+    expect(failRes.status).toBe(502);
+    expect(failRes.accepted).toBe(false);
+    expect(failRes.message).not.toContain('re_secret_prod_key_999');
+  });
+
+  it('aborts Resend delivery on bounded timeout and returns controlled 504 without leaking secrets', async () => {
+    const hangingFetch = vi.fn(
+      (_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        }),
+    ) as unknown as typeof fetch;
+
+    const service = new StatelessOtpService({
+      hmacSecret: secret,
+      resendApiKey: 're_timeout_secret_key_777',
+      fromEmail: 'DrawTune <security@example.com>',
+      isProduction: true,
+      resendTimeoutMs: 25,
+      fetchImpl: hangingFetch,
+    });
+
+    const timeoutRes = await service.requestOtp('user@example.com', '127.0.0.1');
+    expect(timeoutRes.status).toBe(504);
+    expect(timeoutRes.accepted).toBe(false);
+    expect(timeoutRes.challengeToken).toBeUndefined();
+    expect(timeoutRes.message).toMatch(/timed out/i);
+    expect(timeoutRes.message).not.toContain('re_timeout_secret_key_777');
+    expect(timeoutRes.message).not.toContain(secret);
+  });
+
   describe('SCR-06 ForgotPasswordScreen UI + Zero-Knowledge Enforcement', () => {
     beforeEach(() => {
       (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};

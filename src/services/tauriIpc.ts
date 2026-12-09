@@ -18,6 +18,13 @@ import {
   pickVerificationIndices,
 } from '@/utils/recoveryKey';
 
+/**
+ * Conservative 25 MiB plaintext cap while Tauri IPC encodes `Vec<u8>` as a JSON
+ * number array (`number[]`), multiplying transient RAM ~15-18x across Rust,
+ * serde_json text (~3.6-4x), JS arrays (~8x), Uint8Array, Blob, and WebView2.
+ */
+export const MAX_SAFE_VAULT_FILE_BYTES = 25 * 1024 * 1024;
+
 export class BackendUnavailableError extends Error {
   constructor(
     message = 'Native Rust vault backend is unavailable in browser preview mode. Launch the Tauri desktop app to perform cryptographic operations.',
@@ -142,6 +149,13 @@ export async function sealVaultSession(): Promise<void> {
 export async function importFilesToVault(
   files: ImportFilePayload[],
 ): Promise<VaultItemSummary[]> {
+  for (const file of files) {
+    if (file.bytes.length > MAX_SAFE_VAULT_FILE_BYTES) {
+      throw new Error(
+        `"${file.name}" exceeds the 25 MiB in-memory safety limit for local encryption. Larger files require streaming binary IPC.`,
+      );
+    }
+  }
   if (!isTauriRuntime()) {
     throw new BackendUnavailableError(
       'File encryption requires the native Rust XChaCha20-Poly1305 engine. Browser preview will not fake local file locking.',

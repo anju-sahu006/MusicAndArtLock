@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { App } from '@/App';
+import { MAX_SAFE_VAULT_FILE_BYTES } from '@/services/tauriIpc';
 import { useAppStore } from '@/stores/appStore';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -347,5 +348,47 @@ describe('Phase 2 Tauri Frontend <-> Rust IPC Integration', () => {
 
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('rejects oversized files before reading bytes or invoking backend import', async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_vault_state') return makeBackendState();
+      if (cmd === 'list_vault_items' || cmd === 'list_audit_logs') return [];
+      if (cmd === 'get_enrolled_behavioral_modalities') return [];
+      return null;
+    });
+
+    await act(async () => {
+      render(<App />);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Vault Command Dashboard')).toBeInTheDocument();
+    });
+
+    const oversizedMockFile = {
+      name: 'huge_backup.zip',
+      type: 'application/zip',
+      size: MAX_SAFE_VAULT_FILE_BYTES + 1,
+      arrayBuffer: vi.fn(),
+    } as unknown as File;
+
+    const fileInput = document.querySelector(
+      'input[type="file"]:not([webkitdirectory])',
+    ) as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(fileInput, { target: { files: [oversizedMockFile] } });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /exceeds the 25 MiB in-memory safety limit/i,
+      );
+    });
+    expect(oversizedMockFile.arrayBuffer).not.toHaveBeenCalled();
+    expect(mockedInvoke).not.toHaveBeenCalledWith(
+      'import_files_to_vault',
+      expect.anything(),
+    );
   });
 });

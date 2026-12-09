@@ -173,11 +173,19 @@ pub fn create_user_and_slots(
     slots: &[SealedKeySlot],
 ) -> Result<String> {
     let tx = conn.transaction()?;
+    let existing_count: i64 =
+        tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+    if existing_count > 0 {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Existing vault account present; refusing to overwrite existing database contents.",
+            ),
+        )));
+    }
+
     let user_id = generate_hex_id();
     let now = now_iso_like();
-
-    // Remove previous test/unsealed profile if re-initializing intentionally
-    tx.execute("DELETE FROM users", [])?;
 
     tx.execute(
         "INSERT INTO users (id, email, display_name, kdf_salt, auth_policy_mode, failed_attempts, locked_until, created_at)
@@ -523,4 +531,60 @@ pub fn list_enrolled_modalities(conn: &Connection, user_id: &str) -> Result<Vec<
     )?;
     let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
     rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::key_slots::{generate_vmk, wrap_vmk, SlotType};
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn refuses_to_overwrite_existing_user_and_preserves_vault_items() {
+        let mut conn = open_encrypted_vault_db(":memory:", "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'").unwrap();
+        let vmk = generate_vmk();
+        let kek = Zeroizing::new([0x22u8; 32]);
+        let slot = wrap_vmk(SlotType::MasterPassword, &kek, [1u8; 16], &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "both:tap_rhythm",
+            &[slot.clone()],
+        )
+        .unwrap();
+
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "item-keep".into(),
+                user_id: uid.clone(),
+                media_type: "document".into(),
+                encrypted_filename: "enc_name".into(),
+                encrypted_original_path: "enc_path".into(),
+                vault_blob_uuid: "0123456789abcdef0123456789abcdef".into(),
+                original_size_bytes: 42,
+                sha256_plaintext_tag: "abcd".into(),
+                locked_at: "1700000000".into(),
+            },
+        )
+        .unwrap();
+
+        // Attempting to create another user must fail without deleting existing data
+        let second = create_user_and_slots(
+            &mut conn,
+            "attacker@evil.local",
+            "Attacker",
+            "draw:tap_rhythm",
+            &[slot],
+        );
+        assert!(second.is_err());
+
+        let preserved_user = load_primary_user(&conn).unwrap().unwrap();
+        assert_eq!(preserved_user.email, "maya@studio.local");
+        let items = list_vault_item_records(&conn, &uid).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "item-keep");
+    }
 }

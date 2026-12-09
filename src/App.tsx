@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { AlertTriangle, ArrowLeft } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuditLogView } from '@/components/audit/AuditLogView';
 import { AuraVoiceSettings } from '@/components/aura/AuraVoiceSettings';
 import { AuraWidget } from '@/components/aura/AuraWidget';
@@ -18,6 +18,9 @@ export function App() {
     activeSection,
     invalidRoute,
     isVaultUnlocked,
+    lockConfirmationFailed,
+    actionError,
+    isBusy,
     showOnboarding,
     hydrateFromBackend,
     setShowOnboarding,
@@ -79,6 +82,59 @@ export function App() {
     return (
       <div className="dt-navy-backdrop min-h-screen">
         <OnboardingWizard onClose={() => setShowOnboarding(false)} />
+        <AuraWidget />
+      </div>
+    );
+  }
+
+  if (lockConfirmationFailed) {
+    return (
+      <div className="dt-navy-backdrop flex min-h-screen items-center justify-center px-6 text-[#F8FAFC]">
+        <section
+          role="alert"
+          aria-label="Lock Confirmation Required"
+          className="dt-card w-full max-w-lg rounded-2xl border-[#EF4444]/40 p-7"
+        >
+          <div className="flex items-center gap-3">
+            <div className="dt-icon-glow flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#EF4444]/40 bg-[#EF4444]/15 text-[#EF4444]">
+              <ShieldAlert className="h-6 w-6" />
+            </div>
+            <div>
+              <h1 className="font-heading text-[20px] font-semibold text-[#F8FAFC]">
+                Vault Lock Not Confirmed
+              </h1>
+              <p className="text-[12px] text-[#FCA5A5]">
+                Fail-closed safeguard active — protected operations disabled
+              </p>
+            </div>
+          </div>
+
+          <p className="mt-4 text-[13px] leading-relaxed text-[#CBD5E1]">
+            {actionError ||
+              'The security backend did not confirm session lock. Decrypted items, viewer state, and speech have been cleared from the interface, and vault operations remain blocked until lock is verified.'}
+          </p>
+
+          <div className="mt-6 flex flex-wrap gap-3">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void lockVault()}
+              className="dt-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-medium disabled:opacity-60"
+            >
+              <Lock className="h-4 w-4" />
+              <span>Retry Backend Lock</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void hydrateFromBackend()}
+              className="dt-btn-glass inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-medium disabled:opacity-60"
+            >
+              <RefreshCw className="h-4 w-4 text-[#22D3EE]" />
+              <span>Verify Backend Session</span>
+            </button>
+          </div>
+        </section>
         <AuraWidget />
       </div>
     );

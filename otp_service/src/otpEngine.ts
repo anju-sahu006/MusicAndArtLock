@@ -4,13 +4,23 @@ export interface OtpServiceConfig {
   hmacSecret: string;
   resendApiKey?: string;
   fromEmail: string;
+  isProduction?: boolean;
+  allowDevNoEmail?: boolean;
   otpTtlMs?: number;
   resendCooldownMs?: number;
   maxVerifyAttempts?: number;
   rateLimitWindowMs?: number;
   maxRequestsPerWindow?: number;
+  resendTimeoutMs?: number;
   now?: () => number;
   fetchImpl?: typeof fetch;
+}
+
+class ResendTimeoutError extends Error {
+  constructor() {
+    super('Resend API request timed out');
+    this.name = 'ResendTimeoutError';
+  }
 }
 
 interface ChallengePayload {
@@ -80,11 +90,14 @@ export class StatelessOtpService {
   private readonly hmacSecret: string;
   private readonly resendApiKey?: string;
   private readonly fromEmail: string;
+  private readonly isProduction: boolean;
+  private readonly allowDevNoEmail: boolean;
   private readonly otpTtlMs: number;
   private readonly resendCooldownMs: number;
   private readonly maxVerifyAttempts: number;
   private readonly rateLimitWindowMs: number;
   private readonly maxRequestsPerWindow: number;
+  private readonly resendTimeoutMs: number;
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
 
@@ -96,14 +109,29 @@ export class StatelessOtpService {
     if (!config.hmacSecret || config.hmacSecret.length < 32) {
       throw new Error('OTP_HMAC_SECRET must be at least 32 characters.');
     }
+    this.isProduction = Boolean(config.isProduction);
+    this.allowDevNoEmail = Boolean(config.allowDevNoEmail);
+    const trimmedKey = config.resendApiKey?.trim();
+    if (this.isProduction && !trimmedKey) {
+      throw new Error('RESEND_API_KEY is required when OTP service runs in production mode.');
+    }
+    if (!this.isProduction && !trimmedKey && !this.allowDevNoEmail) {
+      throw new Error(
+        'RESEND_API_KEY is missing. Provide RESEND_API_KEY or set allowDevNoEmail: true for explicit dev testing.',
+      );
+    }
     this.hmacSecret = config.hmacSecret;
-    this.resendApiKey = config.resendApiKey;
+    this.resendApiKey = trimmedKey || undefined;
     this.fromEmail = config.fromEmail;
     this.otpTtlMs = config.otpTtlMs ?? 5 * 60 * 1000;
     this.resendCooldownMs = config.resendCooldownMs ?? 60 * 1000;
     this.maxVerifyAttempts = config.maxVerifyAttempts ?? 5;
     this.rateLimitWindowMs = config.rateLimitWindowMs ?? 60 * 60 * 1000;
     this.maxRequestsPerWindow = config.maxRequestsPerWindow ?? 5;
+    this.resendTimeoutMs =
+      config.resendTimeoutMs !== undefined && config.resendTimeoutMs > 0
+        ? config.resendTimeoutMs
+        : 8_000;
     this.now = config.now ?? (() => Date.now());
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
@@ -209,7 +237,30 @@ export class StatelessOtpService {
     this.challengeState.set(jti, { attempts: 0, used: false, exp });
 
     if (this.resendApiKey) {
-      await this.sendViaResend(normalized, otp);
+      try {
+        await this.sendViaResend(normalized, otp);
+      } catch (err) {
+        this.challengeState.delete(jti);
+        if (err instanceof ResendTimeoutError) {
+          return {
+            status: 504,
+            accepted: false,
+            message: 'Email verification delivery timed out. Please try again shortly.',
+          };
+        }
+        return {
+          status: 502,
+          accepted: false,
+          message: 'Unable to deliver verification email right now. Try again shortly.',
+        };
+      }
+    } else if (this.isProduction || !this.allowDevNoEmail) {
+      this.challengeState.delete(jti);
+      return {
+        status: 500,
+        accepted: false,
+        message: 'Email delivery provider is not configured.',
+      };
     }
 
     return {
@@ -333,21 +384,38 @@ export class StatelessOtpService {
   }
 
   private async sendViaResend(recipientEmail: string, otp: string): Promise<void> {
-    const resp = await this.fetchImpl('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.resendApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: this.fromEmail,
-        to: [recipientEmail],
-        subject: 'DrawTune Lock — Verification Code',
-        text: `Your DrawTune Lock verification code is ${otp}. It expires in 5 minutes. Note: Email verification alone never unlocks your encrypted vault.`,
-      }),
-    });
-    if (!resp.ok) {
-      throw new Error(`Resend email delivery failed with status ${resp.status}`);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.resendTimeoutMs);
+
+    try {
+      const resp = await this.fetchImpl('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: this.fromEmail,
+          to: [recipientEmail],
+          subject: 'DrawTune Lock — Verification Code',
+          text: `Your DrawTune Lock verification code is ${otp}. It expires in 5 minutes. Note: Email verification alone never unlocks your encrypted vault.`,
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`Resend email delivery failed with status ${resp.status}`);
+      }
+    } catch (err) {
+      if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+        throw new ResendTimeoutError();
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

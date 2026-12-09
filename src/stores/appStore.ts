@@ -10,6 +10,7 @@ import {
   importFilesToVault,
   initializeZeroKnowledgeAccount,
   isTauriRuntime,
+  MAX_SAFE_VAULT_FILE_BYTES,
   sealVaultSession,
   unlockVaultWithBehavioral,
   unlockVaultWithCredential,
@@ -50,6 +51,7 @@ interface AppState {
   sidebarCollapsed: boolean;
   vaultExists: boolean;
   isVaultUnlocked: boolean;
+  lockConfirmationFailed: boolean;
   showOnboarding: boolean;
   displayName: string | null;
   emailMasked: string | null;
@@ -93,6 +95,7 @@ interface AppState {
   dismissCaption: () => void;
   interruptVoice: () => void;
   clearFeedback: () => void;
+  setActionError: (message: string) => void;
   setAura: (state: AuraVisualState, message: string) => void;
 
   hydrateFromBackend: () => Promise<void>;
@@ -173,6 +176,7 @@ export const useAppStore = create<AppState>((set, get) => {
   sidebarCollapsed: false,
   vaultExists: false,
   isVaultUnlocked: !isTauriRuntime(),
+  lockConfirmationFailed: false,
   showOnboarding: false,
   displayName: null,
   emailMasked: null,
@@ -356,6 +360,14 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ isSpeaking: false });
   },
   clearFeedback: () => set({ actionError: null, lastNotice: null, stepUpPrompt: null }),
+  setActionError: (message) =>
+    set({
+      actionError: message,
+      lastNotice: null,
+      auraState: 'retry',
+      auraMessage: message,
+      captionVisible: true,
+    }),
   setAura: (auraState, auraMessage) =>
     set({ auraState, auraMessage, captionVisible: true }),
 
@@ -382,6 +394,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!vaultState.vaultExists) {
         set({
           ...applyVaultStateToStore(vaultState),
+          lockConfirmationFailed: false,
           showOnboarding: true,
           items: [],
           auditLogs: [],
@@ -398,6 +411,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!vaultState.isUnlocked) {
         set({
           ...applyVaultStateToStore(vaultState),
+          lockConfirmationFailed: false,
           showOnboarding: false,
           items: [],
           auditLogs: [],
@@ -446,6 +460,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
       set({
         ...applyVaultStateToStore(vaultState),
+        lockConfirmationFailed: false,
         showOnboarding: false,
         items,
         auditLogs,
@@ -488,6 +503,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
       set({
         ...applyVaultStateToStore(vaultState),
+        lockConfirmationFailed: false,
         items,
         auditLogs,
         enrolledModalities,
@@ -536,6 +552,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ]);
         set({
           ...applyVaultStateToStore(resp.vaultState),
+          lockConfirmationFailed: false,
           items,
           auditLogs,
           enrolledModalities,
@@ -586,6 +603,11 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   enrollBehavioralSamples: async (samples) => {
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
     set({
       isBusy: true,
       actionError: null,
@@ -621,22 +643,36 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   lockVault: async () => {
-    // Immediately cancel any active or queued voice utterances when sealing the vault
+    // Immediately cancel speech and clear frontend decrypted metadata, notices,
+    // and navigation history as soon as locking is requested.
     getVoiceEngine().stop();
     set({
       isBusy: true,
       actionError: null,
       lastNotice: null,
       stepUpPrompt: null,
+      activeSection: 'dashboard',
+      navHistory: ['dashboard'],
+      navIndex: 0,
+      invalidRoute: null,
+      items: [],
+      auditLogs: [],
       isSpeaking: false,
+      lockConfirmationFailed: false,
     });
     try {
       await sealVaultSession();
       set({
         isVaultUnlocked: false,
+        lockConfirmationFailed: false,
+        activeSection: 'dashboard',
+        navHistory: ['dashboard'],
+        navIndex: 0,
         invalidRoute: null,
         items: [],
         auditLogs: [],
+        lastNotice: null,
+        stepUpPrompt: null,
         isBusy: false,
         auraState: 'idle',
         auraMessage: getSafeGuidanceMessage('VAULT_LOCKED'),
@@ -644,25 +680,36 @@ export const useAppStore = create<AppState>((set, get) => {
         activeGuidanceEvent: 'VAULT_LOCKED',
       });
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      if (err instanceof BackendUnavailableError) {
-        set({
-          isBusy: false,
-          actionError: msg,
-          auraState: 'retry',
-          auraMessage: 'Lock/unlock session requires the Tauri desktop runtime.',
-        });
-        return;
-      }
+      const detail = extractErrorMessage(err);
+      const failureMessage =
+        err instanceof BackendUnavailableError
+          ? `Vault lock could not be confirmed: ${detail} Protected operations are blocked.`
+          : `Vault lock could not be confirmed by the security backend (${detail}). Protected operations are blocked until lock succeeds.`;
       set({
+        lockConfirmationFailed: true,
         isBusy: false,
-        actionError: msg,
+        actionError: failureMessage,
+        lastNotice: null,
         auraState: 'retry',
+        auraMessage: failureMessage,
+        captionVisible: true,
       });
     }
   },
 
   importFiles: async (files) => {
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    for (const file of files) {
+      if (file.bytes.length > MAX_SAFE_VAULT_FILE_BYTES) {
+        const msg = `"${file.name}" exceeds the 25 MiB in-memory JSON IPC safety limit for encryption.`;
+        set({ actionError: msg, lastNotice: null, auraState: 'retry', auraMessage: msg });
+        return false;
+      }
+    }
     set({
       isBusy: true,
       actionError: null,
@@ -698,6 +745,11 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   removeItem: async (itemId) => {
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
     set({ isBusy: true, actionError: null, lastNotice: null });
     try {
       await deleteVaultItem(itemId);
@@ -729,6 +781,11 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   saveSecurityPreferences: async (behavioralPreference, rhythmicModality) => {
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
     set({ isBusy: true, actionError: null, lastNotice: null });
     try {
       const vaultState = await updateSecurityPreferences(

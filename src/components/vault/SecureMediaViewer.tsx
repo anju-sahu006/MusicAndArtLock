@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ChevronLeft,
@@ -11,7 +11,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { openProtectedMediaPreview } from '@/services/tauriIpc';
+import {
+  MAX_SAFE_VAULT_FILE_BYTES,
+  openProtectedMediaPreview,
+} from '@/services/tauriIpc';
 import { useAppStore } from '@/stores/appStore';
 import type { VaultItemSummary } from '@/types/vault';
 
@@ -26,7 +29,13 @@ export function SecureMediaViewer({
   initialItemId,
   onClose,
 }: SecureMediaViewerProps) {
-  const { isVaultUnlocked, stealthBlur, triggerGuidance, interruptVoice } = useAppStore();
+  const {
+    isVaultUnlocked,
+    lockConfirmationFailed,
+    stealthBlur,
+    triggerGuidance,
+    interruptVoice,
+  } = useAppStore();
 
   const initialIndex = Math.max(
     0,
@@ -40,42 +49,77 @@ export function SecureMediaViewer({
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [mimeType, setMimeType] = useState<string>('');
   const [filename, setFilename] = useState<string>('');
+  const activeObjectUrlRef = useRef<string | null>(null);
 
   const activeItem = items[currentIndex];
 
-  // Immediately revoke viewer access & ephemeral Blob URL if vault locks
+  const clearViewerMediaState = useCallback(() => {
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+      activeObjectUrlRef.current = null;
+    }
+    setObjectUrl(null);
+    setFilename('');
+    setMimeType('');
+    setUnsupportedName(null);
+    setError(null);
+    setZoom(1);
+  }, []);
+
+  const resetAndClose = useCallback(() => {
+    clearViewerMediaState();
+    setLoading(false);
+    onClose();
+  }, [clearViewerMediaState, onClose]);
+
+  // Immediately revoke viewer access & ephemeral Blob URL if vault locks or lock verification fails
   useEffect(() => {
-    if (!isVaultUnlocked) {
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
-      setObjectUrl(null);
+    if (!isVaultUnlocked || lockConfirmationFailed) {
+      clearViewerMediaState();
+      setLoading(false);
       onClose();
     }
-  }, [isVaultUnlocked, objectUrl, onClose]);
+  }, [isVaultUnlocked, lockConfirmationFailed, clearViewerMediaState, onClose]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') resetAndClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [resetAndClose]);
 
   useEffect(() => {
-    if (!activeItem || !isVaultUnlocked) return;
+    if (!activeItem || !isVaultUnlocked || lockConfirmationFailed) return;
 
     let cancelled = false;
     let createdUrl: string | null = null;
 
+    // Clear previous item's URL and decrypted metadata synchronously before loading next item
+    clearViewerMediaState();
     setLoading(true);
-    setError(null);
-    setUnsupportedName(null);
-    setZoom(1);
+
+    if (activeItem.sizeBytes > MAX_SAFE_VAULT_FILE_BYTES) {
+      setError(
+        'This protected file exceeds the 25 MiB in-memory JSON IPC safety limit for inline preview. Existing encrypted vault data remains untouched.',
+      );
+      setLoading(false);
+      return () => {
+        cancelled = true;
+        interruptVoice();
+      };
+    }
 
     void openProtectedMediaPreview(activeItem.id)
       .then((preview) => {
-        if (cancelled || !useAppStore.getState().isVaultUnlocked) return;
+        const currentStore = useAppStore.getState();
+        if (
+          cancelled ||
+          !currentStore.isVaultUnlocked ||
+          currentStore.lockConfirmationFailed
+        ) {
+          return;
+        }
         setFilename(preview.filename);
         setMimeType(preview.mimeType);
 
@@ -90,18 +134,19 @@ export function SecureMediaViewer({
         const byteArray = new Uint8Array(preview.bytes);
         const blob = new Blob([byteArray], { type: preview.mimeType });
         createdUrl = URL.createObjectURL(blob);
+        activeObjectUrlRef.current = createdUrl;
         setObjectUrl(createdUrl);
         setLoading(false);
         triggerGuidance('MEDIA_VIEWER_OPENED');
       })
       .catch((err) => {
         if (cancelled) return;
+        clearViewerMediaState();
         setError(
           err instanceof Error
             ? err.message
             : 'Unable to open protected media preview.',
         );
-        setObjectUrl(null);
         setLoading(false);
       });
 
@@ -109,12 +154,26 @@ export function SecureMediaViewer({
       cancelled = true;
       if (createdUrl) {
         URL.revokeObjectURL(createdUrl);
+        if (activeObjectUrlRef.current === createdUrl) {
+          activeObjectUrlRef.current = null;
+        }
+      } else if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current);
+        activeObjectUrlRef.current = null;
       }
       interruptVoice();
     };
-  }, [activeItem?.id, isVaultUnlocked, triggerGuidance, interruptVoice]);
+  }, [
+    activeItem?.id,
+    activeItem?.sizeBytes,
+    isVaultUnlocked,
+    lockConfirmationFailed,
+    clearViewerMediaState,
+    triggerGuidance,
+    interruptVoice,
+  ]);
 
-  if (!activeItem || !isVaultUnlocked) return null;
+  if (!activeItem || !isVaultUnlocked || lockConfirmationFailed) return null;
 
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < items.length - 1;
@@ -205,7 +264,7 @@ export function SecureMediaViewer({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={resetAndClose}
             aria-label="Close Secure Viewer"
             className="dt-btn-primary inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium"
           >

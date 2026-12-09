@@ -12,7 +12,10 @@ import {
   ShieldCheck,
   UploadCloud,
 } from 'lucide-react';
-import type { ImportFilePayload } from '@/services/tauriIpc';
+import {
+  MAX_SAFE_VAULT_FILE_BYTES,
+  type ImportFilePayload,
+} from '@/services/tauriIpc';
 import { useAppStore } from '@/stores/appStore';
 
 function formatBytes(bytes: number): string {
@@ -55,8 +58,8 @@ export function VaultDashboard() {
     lastNotice,
     importFiles,
     clearFeedback,
+    setActionError,
     navigateTo,
-    setAura,
   } = useAppStore();
 
   const [isDragging, setIsDragging] = useState(false);
@@ -73,7 +76,17 @@ export function VaultDashboard() {
     try {
       const payloads: ImportFilePayload[] = [];
       for (const file of Array.from(fileList)) {
+        if (file.size > MAX_SAFE_VAULT_FILE_BYTES) {
+          throw new Error(
+            `"${file.name}" (${formatBytes(file.size)}) exceeds the 25 MiB in-memory safety limit and was skipped before reading into RAM.`,
+          );
+        }
         const bytes = await readFileAsBytes(file);
+        if (bytes.byteLength > MAX_SAFE_VAULT_FILE_BYTES) {
+          throw new Error(
+            `"${file.name}" exceeds the 25 MiB in-memory safety limit.`,
+          );
+        }
         const isImage = file.type.startsWith('image/');
         const mediaType = forceFolderType
           ? 'folder'
@@ -95,7 +108,7 @@ export function VaultDashboard() {
       await importFiles(payloads);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to read selected files.';
-      setAura('retry', msg);
+      setActionError(msg);
     }
   };
 
