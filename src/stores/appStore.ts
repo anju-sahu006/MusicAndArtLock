@@ -61,6 +61,9 @@ interface AppState {
   lockConfirmationFailed: boolean;
   sessionEndedReason: SessionEndedReason;
   idleTimeoutMinutes: number;
+  pendingDtvOpen: boolean;
+  externalPreviewOpen: boolean;
+  externalPreviewNonce: number;
   showOnboarding: boolean;
   displayName: string | null;
   emailMasked: string | null;
@@ -120,6 +123,8 @@ interface AppState {
   lockVault: (options?: { reason?: 'manual' | 'idle' }) => Promise<void>;
   logoutVault: () => Promise<void>;
   handleExpiredBackendSession: (reasonMessage?: string) => void;
+  notifyPendingDtvRequest: () => void;
+  closeExternalPreview: () => void;
   importFiles: (files: ImportFilePayload[]) => Promise<boolean>;
   removeItem: (itemId: string) => Promise<boolean>;
   saveSecurityPreferences: (
@@ -209,6 +214,8 @@ export const useAppStore = create<AppState>((set, get) => {
       isVaultUnlocked: false,
       lockConfirmationFailed: false,
       sessionEndedReason: reason,
+      pendingDtvOpen: false,
+      externalPreviewOpen: false,
       displayName: options?.clearAccountBadge ? null : prev.displayName,
       emailMasked: options?.clearAccountBadge ? null : prev.emailMasked,
       enrolledModalities: options?.clearAccountBadge ? [] : prev.enrolledModalities,
@@ -260,6 +267,9 @@ export const useAppStore = create<AppState>((set, get) => {
   lockConfirmationFailed: false,
   sessionEndedReason: null,
   idleTimeoutMinutes: 15,
+  pendingDtvOpen: false,
+  externalPreviewOpen: false,
+  externalPreviewNonce: 0,
   showOnboarding: false,
   displayName: null,
   emailMasked: null,
@@ -495,6 +505,8 @@ export const useAppStore = create<AppState>((set, get) => {
         set({
           ...applyVaultStateToStore(vaultState),
           lockConfirmationFailed: false,
+          pendingDtvOpen: Boolean(vaultState.hasPendingDtvOpen),
+          externalPreviewOpen: false,
           showOnboarding: false,
           items: [],
           auditLogs: [],
@@ -512,9 +524,15 @@ export const useAppStore = create<AppState>((set, get) => {
         fetchAuditLogs(),
       ]);
 
-      set({
+      const shouldOpenPending = Boolean(vaultState.hasPendingDtvOpen);
+      set((prev) => ({
         ...applyVaultStateToStore(vaultState),
         sessionEndedReason: null,
+        pendingDtvOpen: false,
+        externalPreviewOpen: shouldOpenPending ? true : prev.externalPreviewOpen,
+        externalPreviewNonce: shouldOpenPending
+          ? prev.externalPreviewNonce + 1
+          : prev.externalPreviewNonce,
         showOnboarding: false,
         items,
         auditLogs,
@@ -522,7 +540,7 @@ export const useAppStore = create<AppState>((set, get) => {
         isHydrating: false,
         auraState: 'success',
         auraMessage: 'Native Rust security core verified and active.',
-      });
+      }));
     } catch (err) {
       set({
         isHydrating: false,
@@ -586,17 +604,23 @@ export const useAppStore = create<AppState>((set, get) => {
         fetchAuditLogs(),
         fetchEnrolledBehavioralModalities(),
       ]);
-      set({
+      const shouldOpenPending = Boolean(vaultState.hasPendingDtvOpen);
+      set((prev) => ({
         ...applyVaultStateToStore(vaultState),
         lockConfirmationFailed: false,
         sessionEndedReason: null,
+        pendingDtvOpen: false,
+        externalPreviewOpen: shouldOpenPending,
+        externalPreviewNonce: shouldOpenPending
+          ? prev.externalPreviewNonce + 1
+          : prev.externalPreviewNonce,
         items,
         auditLogs,
         enrolledModalities,
         isBusy: false,
         invalidRoute: null,
         lastNotice: 'Vault unlocked by native Rust security core.',
-      });
+      }));
       get().triggerGuidance('VAULT_UNLOCKED', { state: 'success' });
       return true;
     } catch (err) {
@@ -611,6 +635,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set({
         isBusy: false,
+        pendingDtvOpen: false,
+        externalPreviewOpen: false,
         actionError: msg,
         auraState: 'retry',
         auraMessage: msg,
@@ -636,10 +662,16 @@ export const useAppStore = create<AppState>((set, get) => {
           fetchAuditLogs(),
           fetchEnrolledBehavioralModalities(),
         ]);
-        set({
-          ...applyVaultStateToStore(resp.vaultState),
+        const shouldOpenPending = Boolean(resp.vaultState.hasPendingDtvOpen);
+        set((prev) => ({
+          ...applyVaultStateToStore(resp.vaultState!),
           lockConfirmationFailed: false,
           sessionEndedReason: null,
+          pendingDtvOpen: false,
+          externalPreviewOpen: shouldOpenPending,
+          externalPreviewNonce: shouldOpenPending
+            ? prev.externalPreviewNonce + 1
+            : prev.externalPreviewNonce,
           items,
           auditLogs,
           enrolledModalities,
@@ -648,7 +680,7 @@ export const useAppStore = create<AppState>((set, get) => {
           lastNotice: `Behavioral unlock verified (${Math.round(resp.confidenceScore * 100)}% confidence).`,
           auraState: 'success',
           auraMessage: resp.message,
-        });
+        }));
         return true;
       }
 
@@ -672,6 +704,8 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set({
         isBusy: false,
+        pendingDtvOpen: false,
+        externalPreviewOpen: false,
         actionError: resp.message,
         auraState: 'retry',
         auraMessage: resp.message,
@@ -681,6 +715,8 @@ export const useAppStore = create<AppState>((set, get) => {
       const msg = extractErrorMessage(err);
       set({
         isBusy: false,
+        pendingDtvOpen: false,
+        externalPreviewOpen: false,
         actionError: msg,
         auraState: 'retry',
         auraMessage: msg,
@@ -907,16 +943,41 @@ export const useAppStore = create<AppState>((set, get) => {
     });
   },
 
+  notifyPendingDtvRequest: () => {
+    const { isVaultUnlocked, lockConfirmationFailed, showOnboarding } = get();
+    if (isVaultUnlocked && !lockConfirmationFailed && !showOnboarding) {
+      set((prev) => ({
+        pendingDtvOpen: false,
+        externalPreviewOpen: true,
+        externalPreviewNonce: prev.externalPreviewNonce + 1,
+      }));
+    } else {
+      set({
+        pendingDtvOpen: true,
+        externalPreviewOpen: false,
+      });
+    }
+  },
+
+  closeExternalPreview: () => {
+    set({
+      pendingDtvOpen: false,
+      externalPreviewOpen: false,
+    });
+  },
+
   lockVault: async (options) => {
     const isIdle = options?.reason === 'idle';
     // Immediately cancel speech and clear frontend decrypted metadata, notices,
-    // and navigation history as soon as locking is requested.
+    // pending external .dtv viewer state, and navigation history as soon as locking is requested.
     getVoiceEngine().stop();
     set({
       isBusy: true,
       actionError: null,
       lastNotice: null,
       stepUpPrompt: null,
+      pendingDtvOpen: false,
+      externalPreviewOpen: false,
       activeSection: 'dashboard',
       navHistory: ['dashboard'],
       navIndex: 0,
@@ -959,6 +1020,8 @@ export const useAppStore = create<AppState>((set, get) => {
       actionError: null,
       lastNotice: null,
       stepUpPrompt: null,
+      pendingDtvOpen: false,
+      externalPreviewOpen: false,
       activeSection: 'dashboard',
       navHistory: ['dashboard'],
       navIndex: 0,

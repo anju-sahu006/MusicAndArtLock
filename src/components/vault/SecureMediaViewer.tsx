@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   MAX_SAFE_VAULT_FILE_BYTES,
+  openPendingDtvPreview,
   openProtectedMediaPreview,
 } from '@/services/tauriIpc';
 import { useAppStore } from '@/stores/appStore';
@@ -21,12 +22,16 @@ import type { VaultItemSummary } from '@/types/vault';
 interface SecureMediaViewerProps {
   items: VaultItemSummary[];
   initialItemId: string;
+  externalDtvMode?: boolean;
+  requestNonce?: number;
   onClose: () => void;
 }
 
 export function SecureMediaViewer({
   items,
   initialItemId,
+  externalDtvMode = false,
+  requestNonce = 0,
   onClose,
 }: SecureMediaViewerProps) {
   const {
@@ -99,7 +104,7 @@ export function SecureMediaViewer({
     clearViewerMediaState();
     setLoading(true);
 
-    if (activeItem.sizeBytes > MAX_SAFE_VAULT_FILE_BYTES) {
+    if (!externalDtvMode && activeItem.sizeBytes > MAX_SAFE_VAULT_FILE_BYTES) {
       setError(
         'This protected file exceeds the 25 MiB in-memory JSON IPC safety limit for inline preview. Existing encrypted vault data remains untouched.',
       );
@@ -110,7 +115,11 @@ export function SecureMediaViewer({
       };
     }
 
-    void openProtectedMediaPreview(activeItem.id)
+    const previewPromise = externalDtvMode
+      ? openPendingDtvPreview()
+      : openProtectedMediaPreview(activeItem.id);
+
+    void previewPromise
       .then((preview) => {
         const currentStore = useAppStore.getState();
         if (
@@ -171,6 +180,8 @@ export function SecureMediaViewer({
   }, [
     activeItem?.id,
     activeItem?.sizeBytes,
+    externalDtvMode,
+    requestNonce,
     isVaultUnlocked,
     lockConfirmationFailed,
     clearViewerMediaState,
@@ -207,7 +218,9 @@ export function SecureMediaViewer({
               {filename || activeItem.name}
             </h2>
             <p className="text-[11px] text-[#94A3B8]">
-              In-Memory RAM Stream • Item {currentIndex + 1} of {items.length}
+              {externalDtvMode
+                ? 'In-Memory RAM Stream • Protected .dtv File'
+                : `In-Memory RAM Stream • Item ${currentIndex + 1} of ${items.length}`}
             </p>
           </div>
         </div>

@@ -86,6 +86,7 @@ export async function fetchVaultState(): Promise<VaultStateResponse> {
       failedAttempts: 0,
       lockedUntil: null,
       idleTimeoutMinutes: 15,
+      hasPendingDtvOpen: false,
       posture: {
         score: null,
         backendConfirmed: false,
@@ -293,6 +294,15 @@ export async function openProtectedMediaPreview(
     );
   }
   return invoke<ProtectedMediaPreview>('open_protected_media_preview', { itemId });
+}
+
+export async function openPendingDtvPreview(): Promise<ProtectedMediaPreview> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Opening protected .dtv containers requires the native Rust cryptographic backend.',
+    );
+  }
+  return invoke<ProtectedMediaPreview>('open_pending_dtv_preview');
 }
 
 export async function changeMasterPassword(

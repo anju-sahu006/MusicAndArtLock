@@ -29,6 +29,15 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": ["dtv"],
+        "name": "DrawTune Vault Container",
+        "description": "Encrypted DrawTune Lock Vault File (.dtv)",
+        "mimeType": "application/x-drawtune-dtv",
+        "role": "Viewer"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

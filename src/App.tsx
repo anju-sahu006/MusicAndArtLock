@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { AlertTriangle, ArrowLeft, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuditLogView } from '@/components/audit/AuditLogView';
 import { AuraVoiceSettings } from '@/components/aura/AuraVoiceSettings';
@@ -9,7 +10,9 @@ import { Sidebar } from '@/components/layout/Sidebar';
 import { TopStatusPill } from '@/components/layout/TopStatusPill';
 import { OnboardingWizard } from '@/components/onboarding/OnboardingWizard';
 import { SecuritySettings } from '@/components/settings/SecuritySettings';
+import { SecureMediaViewer } from '@/components/vault/SecureMediaViewer';
 import { VaultExplorer } from '@/components/vault/VaultExplorer';
+import { isTauriRuntime } from '@/services/tauriIpc';
 import { getVoiceEngine } from '@/services/voiceEngine';
 import { useAppStore } from '@/stores/appStore';
 
@@ -20,6 +23,8 @@ export function App() {
     isVaultUnlocked,
     lockConfirmationFailed,
     idleTimeoutMinutes,
+    externalPreviewOpen,
+    externalPreviewNonce,
     actionError,
     isBusy,
     showOnboarding,
@@ -31,11 +36,43 @@ export function App() {
     goForward,
     toggleStealthBlur,
     lockVault,
+    notifyPendingDtvRequest,
+    closeExternalPreview,
   } = useAppStore();
 
   useEffect(() => {
     void hydrateFromBackend();
   }, [hydrateFromBackend]);
+
+  // Listen for warm-launch `.dtv` file open events from Tauri single-instance plugin
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: UnlistenFn | undefined;
+    try {
+      void listen('dtv-open-requested', () => {
+        if (active) {
+          notifyPendingDtvRequest();
+        }
+      })
+        .then((fn) => {
+          if (active) {
+            unlisten = fn;
+          } else {
+            fn();
+          }
+        })
+        .catch(() => {
+          // Ignore in partial test mocks without Tauri event internals
+        });
+    } catch {
+      // Ignore in partial test mocks
+    }
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [notifyPendingDtvRequest]);
 
   useEffect(() => {
     const handleHashOrPop = () => {
@@ -257,6 +294,25 @@ export function App() {
           )}
         </main>
       </div>
+
+      {externalPreviewOpen && (
+        <SecureMediaViewer
+          items={[
+            {
+              id: '__pending_dtv__',
+              name: 'Protected .dtv File',
+              mediaType: 'document',
+              sizeBytes: 0,
+              lockedAt: '',
+              encryptedBlobId: 'dtv',
+            },
+          ]}
+          initialItemId="__pending_dtv__"
+          externalDtvMode
+          requestNonce={externalPreviewNonce}
+          onClose={closeExternalPreview}
+        />
+      )}
 
       <AuraWidget />
     </div>

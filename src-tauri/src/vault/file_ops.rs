@@ -47,6 +47,12 @@ pub const MAX_DTV_PLAINTEXT_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB
 const POLY1305_TAG_BYTES: u64 = 16;
 const CHUNK_LEN_PREFIX_BYTES: u64 = 4;
 const CHUNK_OVERHEAD_BYTES: u64 = CHUNK_LEN_PREFIX_BYTES + POLY1305_TAG_BYTES;
+const DTV_FIXED_HEADER_BYTES: u64 = 4 + 16 + 24 + 4 + (32 + POLY1305_TAG_BYTES) + 8 + 8;
+
+pub fn max_dtv_container_bytes() -> u64 {
+    let max_chunks = MAX_DTV_PLAINTEXT_BYTES.div_ceil(CHUNK_SIZE_BYTES as u64);
+    DTV_FIXED_HEADER_BYTES + MAX_DTV_PLAINTEXT_BYTES + max_chunks * CHUNK_OVERHEAD_BYTES
+}
 
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -237,12 +243,54 @@ pub fn decrypt_reader_to_bytes<R: Read>(
     decrypt_reader_to_bytes_with_len(reader, None, vmk)
 }
 
+/// Validates and decrypts an arbitrary `.dtv` file path strictly in memory.
+/// Rejects non-`.dtv` extensions, symlinks/directories, oversized containers, and invalid DTV1 framing.
+pub fn decrypt_dtv_path_to_bytes(
+    dtv_path: &Path,
+    vmk: &Zeroizing<[u8; 32]>,
+) -> Result<([u8; 16], Zeroizing<Vec<u8>>), FileOpsError> {
+    let has_dtv_ext = dtv_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("dtv"))
+        .unwrap_or(false);
+    if !has_dtv_ext {
+        return Err(FileOpsError::InvalidContainer);
+    }
+
+    let sym_meta = fs::symlink_metadata(dtv_path)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(FileOpsError::InvalidContainer);
+    }
+
+    let file = File::open(dtv_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(FileOpsError::InvalidContainer);
+    }
+    let actual_len = meta.len();
+    if actual_len > max_dtv_container_bytes() {
+        return Err(FileOpsError::InvalidContainer);
+    }
+
+    decrypt_reader_to_bytes_with_len_and_id(file, Some(actual_len), vmk)
+}
+
 /// Core reader-based DTV1 decryptor validating all header invariants prior to allocation.
 pub fn decrypt_reader_to_bytes_with_len<R: Read>(
-    mut reader: R,
+    reader: R,
     actual_file_len: Option<u64>,
     vmk: &Zeroizing<[u8; 32]>,
 ) -> Result<Zeroizing<Vec<u8>>, FileOpsError> {
+    let (_, bytes) = decrypt_reader_to_bytes_with_len_and_id(reader, actual_file_len, vmk)?;
+    Ok(bytes)
+}
+
+pub fn decrypt_reader_to_bytes_with_len_and_id<R: Read>(
+    mut reader: R,
+    actual_file_len: Option<u64>,
+    vmk: &Zeroizing<[u8; 32]>,
+) -> Result<([u8; 16], Zeroizing<Vec<u8>>), FileOpsError> {
     let mut magic = [0u8; 4];
     reader
         .read_exact(&mut magic)
@@ -374,7 +422,7 @@ pub fn decrypt_reader_to_bytes_with_len<R: Read>(
         return Err(FileOpsError::InvalidContainer);
     }
 
-    Ok(result)
+    Ok((file_id, result))
 }
 
 pub fn remove_vault_blob(vault_dir: &Path, blob_uuid: &str) -> Result<(), FileOpsError> {
@@ -392,37 +440,44 @@ pub fn safe_blob_path(vault_dir: &Path, blob_uuid: &str) -> Result<PathBuf, File
     Ok(vault_dir.join(format!("{blob_uuid}.dtv")))
 }
 
+/// Sniffs safe image & PDF content signatures strictly from decoded magic bytes.
+/// Used for `.dtv` files opened directly when no encrypted DB filename metadata is attached.
+pub fn detect_safe_viewer_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    None
+}
+
 /// Verifies safe image & PDF formats using both extension and magic-byte header
 /// so active/scriptable formats (e.g., SVG/HTML) cannot spoof preview MIME types.
 pub fn detect_safe_viewer_mime(filename: &str, bytes: &[u8]) -> Option<&'static str> {
     let lower = filename.to_ascii_lowercase();
-    if lower.ends_with(".png") && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        return Some("image/png");
+    let detected = detect_safe_viewer_mime_from_bytes(bytes)?;
+    match detected {
+        "image/png" if lower.ends_with(".png") => Some(detected),
+        "image/jpeg" if lower.ends_with(".jpg") || lower.ends_with(".jpeg") => Some(detected),
+        "image/webp" if lower.ends_with(".webp") => Some(detected),
+        "image/gif" if lower.ends_with(".gif") => Some(detected),
+        "image/bmp" if lower.ends_with(".bmp") => Some(detected),
+        "application/pdf" if lower.ends_with(".pdf") => Some(detected),
+        _ => None,
     }
-    if (lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
-        && bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-    {
-        return Some("image/jpeg");
-    }
-    if lower.ends_with(".webp")
-        && bytes.len() >= 12
-        && &bytes[0..4] == b"RIFF"
-        && &bytes[8..12] == b"WEBP"
-    {
-        return Some("image/webp");
-    }
-    if lower.ends_with(".gif")
-        && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
-    {
-        return Some("image/gif");
-    }
-    if lower.ends_with(".bmp") && bytes.starts_with(b"BM") {
-        return Some("image/bmp");
-    }
-    if lower.ends_with(".pdf") && bytes.starts_with(b"%PDF-") {
-        return Some("application/pdf");
-    }
-    None
 }
 
 #[cfg(test)]
@@ -558,5 +613,49 @@ mod tests {
         // Mismatched magic bytes or SVG must be rejected
         assert_eq!(detect_safe_viewer_mime("fake.png", b"<svg>"), None);
         assert_eq!(detect_safe_viewer_mime("vector.svg", b"<svg>"), None);
+        assert_eq!(
+            detect_safe_viewer_mime_from_bytes(&[0x89, 0x50, 0x4E, 0x47, 0x0D]),
+            Some("image/png")
+        );
+        assert_eq!(detect_safe_viewer_mime_from_bytes(b"%PDF-1.7\n"), Some("application/pdf"));
+        assert_eq!(detect_safe_viewer_mime_from_bytes(b"<svg><script>"), None);
+    }
+
+    #[test]
+    fn decrypt_dtv_path_enforces_extension_regular_file_and_vmk_authentication() {
+        let vmk = Zeroizing::new([0x44u8; 32]);
+        let wrong_vmk = Zeroizing::new([0x55u8; 32]);
+        let mut tmp_dir = std::env::temp_dir();
+        tmp_dir.push(format!("dtv_path_test_{}", generate_hex_id()));
+        let res = encrypt_bytes_to_vault_blob(&tmp_dir, &vmk, b"DTV path secret").unwrap();
+        let valid_path = safe_blob_path(&tmp_dir, &res.blob_uuid).unwrap();
+
+        let (file_id, decrypted) = decrypt_dtv_path_to_bytes(&valid_path, &vmk).unwrap();
+        assert_eq!(bytes_to_hex(&file_id), res.blob_uuid);
+        assert_eq!(decrypted.as_slice(), b"DTV path secret");
+
+        // Wrong VMK must fail closed
+        assert!(matches!(
+            decrypt_dtv_path_to_bytes(&valid_path, &wrong_vmk),
+            Err(FileOpsError::FekWrap)
+        ));
+
+        // Non-.dtv extension rejected even if bytes are identical
+        let renamed_txt = tmp_dir.join("disguised.txt");
+        fs::copy(&valid_path, &renamed_txt).unwrap();
+        assert!(matches!(
+            decrypt_dtv_path_to_bytes(&renamed_txt, &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+
+        // Directory with .dtv name rejected
+        let dir_dtv = tmp_dir.join("folder.dtv");
+        fs::create_dir_all(&dir_dtv).unwrap();
+        assert!(matches!(
+            decrypt_dtv_path_to_bytes(&dir_dtv, &vmk),
+            Err(FileOpsError::InvalidContainer)
+        ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

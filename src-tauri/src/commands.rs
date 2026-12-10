@@ -25,9 +25,10 @@ use crate::vault::db::{
     VaultItemRecord, DEFAULT_IDLE_TIMEOUT_MINUTES,
 };
 use crate::vault::file_ops::{
-    compute_sha256_hex, decrypt_metadata_string, decrypt_vault_blob_to_bytes,
-    detect_safe_viewer_mime, encrypt_bytes_to_vault_blob, encrypt_metadata_string,
-    generate_hex_id, remove_vault_blob, MAX_DTV_PLAINTEXT_BYTES,
+    bytes_to_hex, compute_sha256_hex, decrypt_dtv_path_to_bytes, decrypt_metadata_string,
+    decrypt_vault_blob_to_bytes, detect_safe_viewer_mime, detect_safe_viewer_mime_from_bytes,
+    encrypt_bytes_to_vault_blob, encrypt_metadata_string, generate_hex_id, remove_vault_blob,
+    MAX_DTV_PLAINTEXT_BYTES,
 };
 
 const RECOVERY_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -39,6 +40,7 @@ pub struct VaultRuntimeState {
     pub verified_otp_reset: Mutex<Option<(String, i64)>>,
     pub last_activity_unix: Mutex<Option<i64>>,
     pub idle_timeout_minutes: Mutex<Option<i64>>,
+    pub pending_dtv_open: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +79,7 @@ pub struct VaultStateResponse {
     pub failed_attempts: i64,
     pub locked_until: Option<String>,
     pub idle_timeout_minutes: i64,
+    pub has_pending_dtv_open: bool,
     pub posture: SecurityPostureDto,
 }
 
@@ -248,6 +251,49 @@ pub fn generate_recovery_key() -> RecoveryKeyBundleResponse {
     RecoveryKeyBundleResponse {
         blocks,
         verify_indices,
+    }
+}
+
+pub fn extract_dtv_path_from_args(args: &[String]) -> Option<PathBuf> {
+    for raw in args.iter().skip(1) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains("://") {
+            continue;
+        }
+        let candidate = PathBuf::from(trimmed);
+        let is_dtv = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("dtv"))
+            .unwrap_or(false);
+        if is_dtv {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn set_pending_dtv_path(state: &VaultRuntimeState, path: PathBuf) -> Result<(), String> {
+    let mut guard = state
+        .pending_dtv_open
+        .lock()
+        .map_err(|_| "Pending DTV mutex poisoned".to_string())?;
+    *guard = Some(path);
+    Ok(())
+}
+
+pub fn has_pending_dtv_request(state: &VaultRuntimeState) -> Result<bool, String> {
+    let guard = state
+        .pending_dtv_open
+        .lock()
+        .map_err(|_| "Pending DTV mutex poisoned".to_string())?;
+    Ok(guard.is_some())
+}
+
+fn clear_pending_dtv_request(state: &VaultRuntimeState) {
+    match state.pending_dtv_open.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => *err.into_inner() = None,
     }
 }
 
@@ -434,6 +480,7 @@ fn get_vault_state_with_conn(
             failed_attempts: 0,
             locked_until: None,
             idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
+            has_pending_dtv_open: has_pending_dtv_request(state)?,
             posture: SecurityPostureDto {
                 score: None,
                 backend_confirmed: true,
@@ -484,6 +531,7 @@ fn get_vault_state_with_conn(
         failed_attempts: user.failed_attempts,
         locked_until: user.locked_until,
         idle_timeout_minutes: user.idle_timeout_minutes,
+        has_pending_dtv_open: has_pending_dtv_request(state)?,
         posture: SecurityPostureDto {
             score: Some(score),
             backend_confirmed: true,
@@ -618,6 +666,7 @@ pub fn unlock_credential_with_conn(
         if let Ok(until_secs) = locked_until_str.parse::<i64>() {
             let now = now_unix_secs();
             if now < until_secs {
+                clear_pending_dtv_request(state);
                 let remaining = until_secs - now;
                 return Err(format!(
                     "Too many failed attempts. Try again in {remaining}s or use Recovery Key."
@@ -663,6 +712,7 @@ pub fn unlock_credential_with_conn(
             get_vault_state_with_conn(conn, state)
         }
         Err(_) => {
+            clear_pending_dtv_request(state);
             let (attempts, locked_until) =
                 record_failed_attempt(conn, &user.id).map_err(|e| e.to_string())?;
             insert_audit_log(
@@ -720,6 +770,13 @@ pub fn clear_runtime_session_state(state: &VaultRuntimeState) -> Result<Option<S
         }
     }
     match state.idle_timeout_minutes.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => {
+            *err.into_inner() = None;
+            poisoned = true;
+        }
+    }
+    match state.pending_dtv_open.lock() {
         Ok(mut guard) => *guard = None,
         Err(err) => {
             *err.into_inner() = None;
@@ -1113,6 +1170,7 @@ pub fn unlock_vault_with_behavioral(
         if let Ok(until_secs) = locked_until_str.parse::<i64>() {
             let now = now_unix_secs();
             if now < until_secs {
+                clear_pending_dtv_request(&state);
                 let remaining = until_secs - now;
                 return Err(format!(
                     "Too many failed attempts. Wait {remaining}s or use Password / Recovery Key."
@@ -1198,6 +1256,7 @@ pub fn unlock_vault_with_behavioral(
             })
         }
         VerificationOutcome::Rejected => {
+            clear_pending_dtv_request(&state);
             let (attempts, locked_until) =
                 record_failed_attempt(&conn, &user.id).map_err(|e| e.to_string())?;
             let _ = insert_audit_log(
@@ -1472,6 +1531,192 @@ pub fn open_protected_media_preview(
     let conn = open_db_with_sealed_key(&app)?;
     let (_, _, vault_dir) = app_paths(&app)?;
     open_protected_media_preview_with_deps(&state, &conn, &vault_dir, &item_id)
+}
+
+fn sanitize_external_dtv_display_name(dtv_path: &Path, detected_mime: Option<&str>) -> String {
+    let raw_stem = dtv_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("protected_file");
+    let cleaned_stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if cleaned_stem.trim().is_empty() {
+        "protected_file".to_string()
+    } else {
+        cleaned_stem.trim().to_string()
+    };
+    let ext = match detected_mime {
+        Some("image/png") => ".png",
+        Some("image/jpeg") => ".jpg",
+        Some("image/webp") => ".webp",
+        Some("image/gif") => ".gif",
+        Some("image/bmp") => ".bmp",
+        Some("application/pdf") => ".pdf",
+        _ => ".dtv",
+    };
+    format!("{stem}{ext}")
+}
+
+/// Validates and decrypts a pending OS-launched `.dtv` file strictly in RAM after authentication.
+/// Never opens `.dtv` files while locked, never exports plaintext, and fails closed on tampering.
+pub fn open_pending_dtv_preview_with_deps(
+    state: &VaultRuntimeState,
+    conn: &Connection,
+    vault_dir: &Path,
+) -> Result<ProtectedMediaPreviewDto, String> {
+    let vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Vault not initialized.".to_string())?;
+
+    let pending_path = state
+        .pending_dtv_open
+        .lock()
+        .map_err(|_| "Pending DTV mutex poisoned".to_string())?
+        .take()
+        .ok_or_else(|| "No pending .dtv file open request.".to_string())?;
+
+    let (file_id, decrypted) = match decrypt_dtv_path_to_bytes(&pending_path, &vmk) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = insert_audit_log(
+                conn,
+                &user.id,
+                "External DTV Open Rejected",
+                "Invalid or Unauthorized Container",
+                None,
+                "blocked",
+            );
+            return Err(
+                "Unable to open .dtv file: container is invalid, tampered, exceeds the 25 MiB safety limit, or does not belong to this vault."
+                    .into(),
+            );
+        }
+    };
+
+    let blob_uuid_hex = bytes_to_hex(&file_id);
+    let matching_rec = list_vault_item_records(conn, &user.id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.vault_blob_uuid == blob_uuid_hex);
+
+    if let Some(rec) = matching_rec {
+        if rec.original_size_bytes < 0 || rec.original_size_bytes as u64 != decrypted.len() as u64 {
+            let _ = insert_audit_log(
+                conn,
+                &user.id,
+                "DTV Preview Integrity Check Failed",
+                "Size Metadata Mismatch",
+                None,
+                "blocked",
+            );
+            return Err("Vault item size metadata does not match decrypted payload.".into());
+        }
+        if let Err(err) = verify_plaintext_sha256(&decrypted, &rec.sha256_plaintext_tag) {
+            let _ = insert_audit_log(
+                conn,
+                &user.id,
+                "DTV Preview Integrity Check Failed",
+                "SHA-256 Digest Mismatch",
+                None,
+                "blocked",
+            );
+            return Err(err);
+        }
+        let filename = decrypt_metadata_string(&vmk, b"DTV1_META_NAME", &rec.encrypted_filename)
+            .unwrap_or_else(|_| "protected_item".to_string());
+        let mime_opt = detect_safe_viewer_mime(&filename, &decrypted);
+        let _ = insert_audit_log(
+            conn,
+            &user.id,
+            "External DTV Preview Opened",
+            mime_opt.unwrap_or("unsupported"),
+            None,
+            "verified",
+        );
+
+        return match mime_opt {
+            Some(mime) => Ok(ProtectedMediaPreviewDto {
+                item_id: rec.id,
+                filename,
+                mime_type: mime.to_string(),
+                supported: true,
+                bytes: decrypted.to_vec(),
+            }),
+            None => Ok(ProtectedMediaPreviewDto {
+                item_id: rec.id,
+                filename,
+                mime_type: "application/octet-stream".to_string(),
+                supported: false,
+                bytes: vec![],
+            }),
+        };
+    }
+
+    // If the file resides directly inside vault_store without an active user DB record, refuse it.
+    if let (Ok(canon_file), Ok(canon_vault)) = (
+        std::fs::canonicalize(&pending_path),
+        std::fs::canonicalize(vault_dir),
+    ) {
+        if canon_file.starts_with(&canon_vault) {
+            let _ = insert_audit_log(
+                conn,
+                &user.id,
+                "External DTV Open Rejected",
+                "Unregistered Vault Store Blob",
+                None,
+                "blocked",
+            );
+            return Err("Protected vault file has no matching active ownership record.".into());
+        }
+    }
+
+    let mime_opt = detect_safe_viewer_mime_from_bytes(&decrypted);
+    let display_name = sanitize_external_dtv_display_name(&pending_path, mime_opt);
+    let _ = insert_audit_log(
+        conn,
+        &user.id,
+        "External DTV Preview Opened",
+        mime_opt.unwrap_or("unsupported"),
+        None,
+        "verified",
+    );
+
+    match mime_opt {
+        Some(mime) => Ok(ProtectedMediaPreviewDto {
+            item_id: format!("dtv:{blob_uuid_hex}"),
+            filename: display_name,
+            mime_type: mime.to_string(),
+            supported: true,
+            bytes: decrypted.to_vec(),
+        }),
+        None => Ok(ProtectedMediaPreviewDto {
+            item_id: format!("dtv:{blob_uuid_hex}"),
+            filename: display_name,
+            mime_type: "application/octet-stream".to_string(),
+            supported: false,
+            bytes: vec![],
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn open_pending_dtv_preview(
+    app: AppHandle,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<ProtectedMediaPreviewDto, String> {
+    ensure_vmk_present(&state)?;
+    let conn = open_db_with_sealed_key(&app)?;
+    let (_, _, vault_dir) = app_paths(&app)?;
+    open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir)
 }
 
 fn check_in_session_cooldown(
@@ -2571,5 +2816,133 @@ mod tests {
         assert_eq!(before.salt, after.salt);
         assert_eq!(before.nonce, after.nonce);
         assert_eq!(before.ciphertext, after.ciphertext);
+    }
+
+    #[test]
+    fn extract_dtv_path_from_args_accepts_dtv_and_ignores_flags_and_other_extensions() {
+        assert_eq!(
+            extract_dtv_path_from_args(&[
+                "drawtune.exe".into(),
+                "--minimized".into(),
+                "C:\\vault\\photo.png".into(),
+                "C:\\vault\\backup.DTV".into(),
+            ]),
+            Some(PathBuf::from("C:\\vault\\backup.DTV"))
+        );
+        assert_eq!(
+            extract_dtv_path_from_args(&[
+                "drawtune.exe".into(),
+                "tauri://localhost".into(),
+                "document.pdf".into(),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn pending_dtv_open_requires_auth_validates_ownership_and_clears_on_fail_lock_and_logout() {
+        let (conn, state, uid, vmk, _rec_key) = setup_full_test_vault();
+        clear_runtime_session_state(&state).unwrap();
+
+        let mut vault_dir = std::env::temp_dir();
+        vault_dir.push(format!("dtv_phase4_cmd_{}", generate_hex_id()));
+        let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+        let enc = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let enc_name = encrypt_metadata_string(&vmk, b"DTV1_META_NAME", "album_cover.png").unwrap();
+        let enc_path = encrypt_metadata_string(&vmk, b"DTV1_META_PATH", "album_cover.png").unwrap();
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-dtv-open".into(),
+                user_id: uid.clone(),
+                media_type: "photo".into(),
+                encrypted_filename: enc_name,
+                encrypted_original_path: enc_path,
+                vault_blob_uuid: enc.blob_uuid.clone(),
+                original_size_bytes: enc.original_size_bytes as i64,
+                sha256_plaintext_tag: enc.sha256_plaintext_hex.clone(),
+                locked_at: "1700000000".into(),
+            },
+        )
+        .unwrap();
+
+        let blob_path = vault_dir.join(format!("{}.dtv", enc.blob_uuid));
+        set_pending_dtv_path(&state, blob_path.clone()).unwrap();
+
+        // Cold locked state preserves pending flag without exposing raw path
+        let locked_state = get_vault_state_with_conn(&conn, &state).unwrap();
+        assert!(!locked_state.is_unlocked);
+        assert!(locked_state.has_pending_dtv_open);
+
+        // Unauthenticated open MUST fail closed and preserve pending request until unlock
+        assert!(open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir).is_err());
+        assert!(has_pending_dtv_request(&state).unwrap());
+
+        // Failed auth clears pending DTV request
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "WrongPassword#2026".into(),
+            },
+            &state,
+        )
+        .is_err());
+        assert!(!has_pending_dtv_request(&state).unwrap());
+
+        // Re-set pending request, unlock legitimately -> preserved -> consumes once in RAM
+        set_pending_dtv_path(&state, blob_path.clone()).unwrap();
+        let unlocked_state = unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "OriginalPass#2026".into(),
+            },
+            &state,
+        )
+        .unwrap();
+        assert!(unlocked_state.is_unlocked);
+        assert!(unlocked_state.has_pending_dtv_open);
+
+        let dto = open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir).unwrap();
+        assert_eq!(dto.filename, "album_cover.png");
+        assert_eq!(dto.mime_type, "image/png");
+        assert!(dto.supported);
+        assert_eq!(dto.bytes, png_bytes);
+        assert!(!has_pending_dtv_request(&state).unwrap());
+        // One-shot consumed
+        assert!(open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir).is_err());
+
+        // Wrong-VMK external .dtv fails closed and logs blocked event
+        let other_vmk = generate_vmk();
+        let mut ext_dir = std::env::temp_dir();
+        ext_dir.push(format!("dtv_phase4_ext_{}", generate_hex_id()));
+        let foreign = encrypt_bytes_to_vault_blob(&ext_dir, &other_vmk, &png_bytes).unwrap();
+        let foreign_path = ext_dir.join(format!("{}.dtv", foreign.blob_uuid));
+        set_pending_dtv_path(&state, foreign_path).unwrap();
+        assert!(open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir).is_err());
+
+        // Unregistered blob inside vault_store (no active DB record for user) must be rejected
+        let orphan = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &png_bytes).unwrap();
+        let orphan_path = vault_dir.join(format!("{}.dtv", orphan.blob_uuid));
+        set_pending_dtv_path(&state, orphan_path).unwrap();
+        assert!(open_pending_dtv_preview_with_deps(&state, &conn, &vault_dir).is_err());
+
+        // Lock / logout wipe pending DTV requests
+        set_pending_dtv_path(&state, blob_path).unwrap();
+        assert!(has_pending_dtv_request(&state).unwrap());
+        logout_session_with_deps(&state, Some(&conn)).unwrap();
+        assert!(!has_pending_dtv_request(&state).unwrap());
+
+        let logs = list_audit_log_records(&conn, &uid).unwrap();
+        assert!(logs
+            .iter()
+            .any(|l| l.event_type == "External DTV Preview Opened" && l.status == "verified"));
+        assert!(logs
+            .iter()
+            .any(|l| l.event_type == "External DTV Open Rejected" && l.status == "blocked"));
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+        let _ = std::fs::remove_dir_all(&ext_dir);
     }
 }

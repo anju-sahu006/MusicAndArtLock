@@ -80,6 +80,7 @@ export interface VaultStateResponse {
   failedAttempts: number;
   lockedUntil: string | null;
   idleTimeoutMinutes: number;
+  hasPendingDtvOpen?: boolean;
   posture: SecurityPosture;
 }
 
