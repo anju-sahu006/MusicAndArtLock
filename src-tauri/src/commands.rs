@@ -19,8 +19,10 @@ use crate::vault::db::{
     insert_audit_log, insert_vault_item, list_audit_log_records, list_enrolled_modalities,
     list_vault_item_records, load_behavioral_template, load_enabled_slot_types,
     load_or_create_db_key, load_primary_user, load_slot_by_type, now_iso_like, now_unix_secs,
-    open_encrypted_vault_db, record_failed_attempt, reset_failed_attempts, update_auth_policy,
-    update_auth_slot, upsert_behavioral_template, VaultItemRecord,
+    open_encrypted_vault_db, record_failed_attempt, remove_behavioral_template_transactional,
+    reset_failed_attempts, update_auth_policy, update_auth_slot,
+    update_auth_slot_transactional, update_idle_timeout, upsert_behavioral_template,
+    VaultItemRecord, DEFAULT_IDLE_TIMEOUT_MINUTES,
 };
 use crate::vault::file_ops::{
     compute_sha256_hex, decrypt_metadata_string, decrypt_vault_blob_to_bytes,
@@ -35,6 +37,8 @@ pub struct VaultRuntimeState {
     pub active_vmk: Mutex<Option<Zeroizing<[u8; 32]>>>,
     pub active_user_id: Mutex<Option<String>>,
     pub verified_otp_reset: Mutex<Option<(String, i64)>>,
+    pub last_activity_unix: Mutex<Option<i64>>,
+    pub idle_timeout_minutes: Mutex<Option<i64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +76,7 @@ pub struct VaultStateResponse {
     pub total_encrypted_bytes: i64,
     pub failed_attempts: i64,
     pub locked_until: Option<String>,
+    pub idle_timeout_minutes: i64,
     pub posture: SecurityPostureDto,
 }
 
@@ -136,6 +141,33 @@ pub struct ImportFilePayload {
 pub struct UpdatePreferencesPayload {
     pub behavioral_preference: String,
     pub rhythmic_modality: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeMasterPasswordPayload {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeBackupPinPayload {
+    pub current_pin: String,
+    pub new_pin: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionSettingsPayload {
+    pub idle_timeout_minutes: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveBehavioralResponse {
+    pub enrolled_modalities: Vec<String>,
+    pub vault_state: VaultStateResponse,
 }
 
 fn app_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
@@ -228,10 +260,23 @@ fn ensure_within_ipc_file_limit(size_bytes: u64, operation: &str) -> Result<(), 
     Ok(())
 }
 
-fn establish_runtime_session(
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn establish_runtime_session_at(
     state: &VaultRuntimeState,
     vmk: Zeroizing<[u8; 32]>,
     user_id: String,
+    idle_timeout_minutes: i64,
+    now_secs: i64,
 ) -> Result<(), String> {
     {
         let mut active_vmk = state
@@ -255,13 +300,121 @@ fn establish_runtime_session(
             .map_err(|_| "OTP state mutex poisoned".to_string())?;
         *otp_guard = None;
     }
+    {
+        let mut last = state
+            .last_activity_unix
+            .lock()
+            .map_err(|_| "Activity mutex poisoned".to_string())?;
+        *last = Some(now_secs);
+    }
+    {
+        let mut timeout_guard = state
+            .idle_timeout_minutes
+            .lock()
+            .map_err(|_| "Idle timeout mutex poisoned".to_string())?;
+        *timeout_guard = Some(idle_timeout_minutes);
+    }
     Ok(())
+}
+
+fn establish_runtime_session(
+    state: &VaultRuntimeState,
+    vmk: Zeroizing<[u8; 32]>,
+    user_id: String,
+    idle_timeout_minutes: i64,
+) -> Result<(), String> {
+    establish_runtime_session_at(
+        state,
+        vmk,
+        user_id,
+        idle_timeout_minutes,
+        now_unix_secs(),
+    )
+}
+
+pub fn require_active_session_at(
+    state: &VaultRuntimeState,
+    conn_opt: Option<&Connection>,
+    now_secs: i64,
+    touch_activity: bool,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let vmk = state
+        .active_vmk
+        .lock()
+        .map_err(|_| "Session mutex poisoned".to_string())?
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "Vault is locked. Unlock to access protected data.".to_string())?;
+
+    let cached_timeout = *state
+        .idle_timeout_minutes
+        .lock()
+        .map_err(|_| "Idle timeout mutex poisoned".to_string())?;
+
+    let timeout_minutes = match cached_timeout {
+        Some(m) => m,
+        None => {
+            let db_minutes = if let Some(conn) = conn_opt {
+                load_primary_user(conn)
+                    .map_err(|e| e.to_string())?
+                    .map(|u| u.idle_timeout_minutes)
+                    .unwrap_or(DEFAULT_IDLE_TIMEOUT_MINUTES)
+            } else {
+                DEFAULT_IDLE_TIMEOUT_MINUTES
+            };
+            let mut guard = state
+                .idle_timeout_minutes
+                .lock()
+                .map_err(|_| "Idle timeout mutex poisoned".to_string())?;
+            *guard = Some(db_minutes);
+            db_minutes
+        }
+    };
+
+    if timeout_minutes > 0 {
+        let last_opt = *state
+            .last_activity_unix
+            .lock()
+            .map_err(|_| "Activity mutex poisoned".to_string())?;
+        if let Some(last_secs) = last_opt {
+            let timeout_secs = timeout_minutes.saturating_mul(60);
+            if now_secs.saturating_sub(last_secs) >= timeout_secs {
+                let user_id_opt = clear_runtime_session_state(state)?;
+                if let (Some(conn), Some(uid)) = (conn_opt, user_id_opt) {
+                    let _ = insert_audit_log(
+                        conn,
+                        &uid,
+                        "Vault Auto-Locked (Idle)",
+                        &format!("{timeout_minutes}m Idle Policy"),
+                        None,
+                        "verified",
+                    );
+                }
+                return Err(
+                    "Session expired due to inactivity. Unlock the vault to continue.".into(),
+                );
+            }
+        }
+    }
+
+    if touch_activity {
+        let mut last = state
+            .last_activity_unix
+            .lock()
+            .map_err(|_| "Activity mutex poisoned".to_string())?;
+        *last = Some(now_secs);
+    }
+
+    Ok(vmk)
 }
 
 fn get_vault_state_with_conn(
     conn: &Connection,
     state: &VaultRuntimeState,
 ) -> Result<VaultStateResponse, String> {
+    // Check idle expiry without updating last_activity_unix on passive state reads
+    let _ = require_active_session_at(state, Some(conn), now_unix_secs(), false);
+
     let user_opt = load_primary_user(conn).map_err(|e| e.to_string())?;
 
     let is_unlocked = state
@@ -280,6 +433,7 @@ fn get_vault_state_with_conn(
             total_encrypted_bytes: 0,
             failed_attempts: 0,
             locked_until: None,
+            idle_timeout_minutes: DEFAULT_IDLE_TIMEOUT_MINUTES,
             posture: SecurityPostureDto {
                 score: None,
                 backend_confirmed: true,
@@ -329,6 +483,7 @@ fn get_vault_state_with_conn(
         total_encrypted_bytes,
         failed_attempts: user.failed_attempts,
         locked_until: user.locked_until,
+        idle_timeout_minutes: user.idle_timeout_minutes,
         posture: SecurityPostureDto {
             score: Some(score),
             backend_confirmed: true,
@@ -444,7 +599,7 @@ pub fn initialize_zero_knowledge_account(
     )
     .map_err(|e| e.to_string())?;
 
-    establish_runtime_session(&state, vmk, user_id)?;
+    establish_runtime_session(&state, vmk, user_id, DEFAULT_IDLE_TIMEOUT_MINUTES)?;
 
     get_vault_state(app, state)
 }
@@ -504,7 +659,7 @@ pub fn unlock_credential_with_conn(
             insert_audit_log(conn, &user.id, "Vault Unlocked", method_label, None, "verified")
                 .map_err(|e| e.to_string())?;
 
-            establish_runtime_session(state, vmk, user.id)?;
+            establish_runtime_session(state, vmk, user.id, user.idle_timeout_minutes)?;
             get_vault_state_with_conn(conn, state)
         }
         Err(_) => {
@@ -551,6 +706,20 @@ pub fn clear_runtime_session_state(state: &VaultRuntimeState) -> Result<Option<S
         }
     }
     match state.verified_otp_reset.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => {
+            *err.into_inner() = None;
+            poisoned = true;
+        }
+    }
+    match state.last_activity_unix.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(err) => {
+            *err.into_inner() = None;
+            poisoned = true;
+        }
+    }
+    match state.idle_timeout_minutes.lock() {
         Ok(mut guard) => *guard = None,
         Err(err) => {
             *err.into_inner() = None;
@@ -606,15 +775,9 @@ pub fn import_files_to_vault(
         ensure_within_ipc_file_limit(f.bytes.len() as u64, "import file")?;
     }
 
-    let vmk = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .as_ref()
-        .ok_or_else(|| "Vault is locked. Unlock before importing files.".to_string())?
-        .clone();
-
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
+    let vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault account not initialized.".to_string())?;
@@ -661,15 +824,9 @@ pub fn list_vault_items(
     app: AppHandle,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<Vec<VaultItemDto>, String> {
-    let vmk = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .as_ref()
-        .ok_or_else(|| "Vault is locked.".to_string())?
-        .clone();
-
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
+    let vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -701,14 +858,7 @@ pub fn verify_plaintext_sha256(plaintext: &[u8], expected_hex: &str) -> Result<(
         return Err("Stored file integrity digest is invalid.".into());
     }
     let actual = compute_sha256_hex(plaintext);
-    if actual.len() != expected.len() {
-        return Err("File integrity verification failed.".into());
-    }
-    let mut diff: u8 = 0;
-    for (a, b) in actual.bytes().zip(expected.bytes()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
+    if !constant_time_eq_bytes(actual.as_bytes(), expected.as_bytes()) {
         return Err(
             "File integrity verification failed: decrypted digest does not match vault record."
                 .into(),
@@ -723,7 +873,7 @@ pub fn export_vault_item_with_deps(
     vault_dir: &Path,
     item_id: &str,
 ) -> Result<Vec<u8>, String> {
-    let vmk = require_unlocked_vmk(state)?;
+    let vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
 
     let user = load_primary_user(conn)
         .map_err(|e| e.to_string())?
@@ -781,16 +931,9 @@ pub fn delete_vault_item(
     item_id: String,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<(), String> {
-    let is_unlocked = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .is_some();
-    if !is_unlocked {
-        return Err("Vault is locked.".into());
-    }
-
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
+    let _vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -818,16 +961,9 @@ pub fn list_audit_logs(
     app: AppHandle,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<Vec<AuditEntryDto>, String> {
-    let is_unlocked = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .is_some();
-    if !is_unlocked {
-        return Err("Vault is locked.".into());
-    }
-
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
+    let _vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -852,16 +988,9 @@ pub fn update_security_preferences(
     payload: UpdatePreferencesPayload,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<VaultStateResponse, String> {
-    let is_unlocked = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .is_some();
-    if !is_unlocked {
-        return Err("Vault is locked.".into());
-    }
-
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
+    let _vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -925,14 +1054,9 @@ pub fn enroll_behavioral_modality(
     samples: Vec<BehavioralSamplePayload>,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<BehavioralEnrollResponse, String> {
-    let is_unlocked = state
-        .active_vmk
-        .lock()
-        .map_err(|_| "Session mutex poisoned".to_string())?
-        .is_some();
-    if !is_unlocked {
-        return Err("Unlock the vault before enrolling behavioral templates.".into());
-    }
+    ensure_vmk_present(&state)?;
+    let mut conn = open_db_with_sealed_key(&app)?;
+    let _vmk = require_active_session_at(&state, Some(&conn), now_unix_secs(), true)?;
 
     let hw_secret = unseal_hardware_secret(&app)?;
     let tek = derive_key_hkdf(
@@ -945,7 +1069,6 @@ pub fn enroll_behavioral_modality(
     let (bundle, consistency_score) =
         build_encrypted_template(&tek, &samples).map_err(|e| e.to_string())?;
 
-    let mut conn = open_db_with_sealed_key(&app)?;
     let user = load_primary_user(&conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -1047,7 +1170,7 @@ pub fn unlock_vault_with_behavioral(
                 "verified",
             );
 
-            establish_runtime_session(&state, vmk, user.id)?;
+            establish_runtime_session(&state, vmk, user.id, user.idle_timeout_minutes)?;
 
             let vault_state = get_vault_state(app, state)?;
             Ok(BehavioralUnlockResponse {
@@ -1256,14 +1379,20 @@ pub struct ProtectedMediaPreviewDto {
     pub bytes: Vec<u8>,
 }
 
-fn require_unlocked_vmk(state: &VaultRuntimeState) -> Result<Zeroizing<[u8; 32]>, String> {
-    state
+fn ensure_vmk_present(state: &VaultRuntimeState) -> Result<(), String> {
+    let is_unlocked = state
         .active_vmk
         .lock()
         .map_err(|_| "Session mutex poisoned".to_string())?
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| "Vault is locked. Viewer access denied.".to_string())
+        .is_some();
+    if !is_unlocked {
+        return Err("Vault is locked. Unlock to access protected data.".to_string());
+    }
+    Ok(())
+}
+
+fn require_unlocked_vmk(state: &VaultRuntimeState) -> Result<Zeroizing<[u8; 32]>, String> {
+    require_active_session_at(state, None, now_unix_secs(), false)
 }
 
 pub fn open_protected_media_preview_with_deps(
@@ -1272,7 +1401,7 @@ pub fn open_protected_media_preview_with_deps(
     vault_dir: &Path,
     item_id: &str,
 ) -> Result<ProtectedMediaPreviewDto, String> {
-    let vmk = require_unlocked_vmk(state)?;
+    let vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
     let user = load_primary_user(conn)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Vault not initialized.".to_string())?;
@@ -1339,9 +1468,471 @@ pub fn open_protected_media_preview(
     item_id: String,
     state: State<'_, VaultRuntimeState>,
 ) -> Result<ProtectedMediaPreviewDto, String> {
+    ensure_vmk_present(&state)?;
     let conn = open_db_with_sealed_key(&app)?;
     let (_, _, vault_dir) = app_paths(&app)?;
     open_protected_media_preview_with_deps(&state, &conn, &vault_dir, &item_id)
+}
+
+fn check_in_session_cooldown(
+    state: &VaultRuntimeState,
+    locked_until: &Option<String>,
+) -> Result<(), String> {
+    if let Some(ref locked_until_str) = locked_until {
+        if let Ok(until_secs) = locked_until_str.parse::<i64>() {
+            let now = now_unix_secs();
+            if now < until_secs {
+                let remaining = until_secs - now;
+                let _ = clear_runtime_session_state(state);
+                return Err(format!(
+                    "Too many failed verification attempts. Vault locked for {remaining}s."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_in_session_verification_failure(
+    conn: &Connection,
+    state: &VaultRuntimeState,
+    user_id: &str,
+    event_type: &str,
+    method_label: &str,
+) -> Result<String, String> {
+    let (attempts, locked_until) =
+        record_failed_attempt(conn, user_id).map_err(|e| e.to_string())?;
+    let _ = insert_audit_log(conn, user_id, event_type, method_label, None, "blocked");
+    if locked_until.is_some() {
+        let _ = clear_runtime_session_state(state);
+        Ok(format!(
+            "Invalid {method_label}. Too many failures — vault locked for 60 seconds."
+        ))
+    } else {
+        Ok(format!(
+            "Invalid {method_label}. Attempt {attempts} of 5 before lockout."
+        ))
+    }
+}
+
+fn rotate_credential_slot_with_deps(
+    state: &VaultRuntimeState,
+    conn: &mut Connection,
+    slot_type: SlotType,
+    current_secret: Zeroizing<String>,
+    new_secret: Zeroizing<String>,
+) -> Result<(), String> {
+    let (method_label, reject_event, success_event, success_method) = match slot_type {
+        SlotType::MasterPassword => (
+            "Master Password",
+            "Master Password Change Rejected",
+            "Master Password Changed",
+            "Master Password Slot",
+        ),
+        SlotType::BackupPin => (
+            "Backup PIN",
+            "Backup PIN Change Rejected",
+            "Backup PIN Changed",
+            "Backup PIN Slot",
+        ),
+        _ => return Err("Unsupported credential rotation slot.".into()),
+    };
+
+    let active_vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Vault not initialized.".to_string())?;
+
+    check_in_session_cooldown(state, &user.locked_until)?;
+
+    if current_secret.is_empty() {
+        return Err(format!("Current {method_label} is required."));
+    }
+    match slot_type {
+        SlotType::MasterPassword => {
+            if new_secret.len() < 10 {
+                return Err("New Master Password must be at least 10 characters.".into());
+            }
+        }
+        SlotType::BackupPin => {
+            if new_secret.len() != 6 || !new_secret.chars().all(|c| c.is_ascii_digit()) {
+                return Err("New Backup PIN must be exactly 6 digits.".into());
+            }
+        }
+        _ => {}
+    }
+
+    let slot = load_slot_by_type(conn, &user.id, slot_type)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{method_label} slot is not enabled."))?;
+
+    let current_kek =
+        derive_key_argon2id(current_secret.as_bytes(), &slot.salt).map_err(|e| e.to_string())?;
+
+    let unwrapped_vmk = match unwrap_vmk(&slot, &current_kek) {
+        Ok(k) => k,
+        Err(_) => {
+            let msg = handle_in_session_verification_failure(
+                conn,
+                state,
+                &user.id,
+                reject_event,
+                method_label,
+            )?;
+            return Err(msg);
+        }
+    };
+
+    if !constant_time_eq_bytes(unwrapped_vmk.as_ref(), active_vmk.as_ref()) {
+        let _ = insert_audit_log(conn, &user.id, reject_event, "Session VMK Mismatch", None, "blocked");
+        let _ = clear_runtime_session_state(state);
+        return Err("Active session key mismatch. Vault locked for safety.".into());
+    }
+
+    let new_salt = generate_salt();
+    let new_kek =
+        derive_key_argon2id(new_secret.as_bytes(), &new_salt).map_err(|e| e.to_string())?;
+    let updated_slot =
+        wrap_vmk(slot_type, &new_kek, new_salt, &unwrapped_vmk).map_err(|e| e.to_string())?;
+
+    update_auth_slot_transactional(conn, &user.id, &updated_slot, success_event, success_method)
+        .map_err(|e| format!("Failed to persist updated {method_label} slot: {e}"))?;
+
+    Ok(())
+}
+
+pub fn change_master_password_with_deps(
+    state: &VaultRuntimeState,
+    conn: &mut Connection,
+    payload: ChangeMasterPasswordPayload,
+) -> Result<(), String> {
+    rotate_credential_slot_with_deps(
+        state,
+        conn,
+        SlotType::MasterPassword,
+        Zeroizing::new(payload.current_password),
+        Zeroizing::new(payload.new_password),
+    )
+}
+
+#[tauri::command]
+pub fn change_master_password(
+    app: AppHandle,
+    payload: ChangeMasterPasswordPayload,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<(), String> {
+    ensure_vmk_present(&state)?;
+    let mut conn = open_db_with_sealed_key(&app)?;
+    change_master_password_with_deps(&state, &mut conn, payload)
+}
+
+pub fn change_backup_pin_with_deps(
+    state: &VaultRuntimeState,
+    conn: &mut Connection,
+    payload: ChangeBackupPinPayload,
+) -> Result<(), String> {
+    rotate_credential_slot_with_deps(
+        state,
+        conn,
+        SlotType::BackupPin,
+        Zeroizing::new(payload.current_pin),
+        Zeroizing::new(payload.new_pin),
+    )
+}
+
+#[tauri::command]
+pub fn change_backup_pin(
+    app: AppHandle,
+    payload: ChangeBackupPinPayload,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<(), String> {
+    ensure_vmk_present(&state)?;
+    let mut conn = open_db_with_sealed_key(&app)?;
+    change_backup_pin_with_deps(&state, &mut conn, payload)
+}
+
+pub fn verify_recovery_key_with_deps(
+    state: &VaultRuntimeState,
+    conn: &Connection,
+    recovery_key: String,
+) -> Result<(), String> {
+    let raw_key = Zeroizing::new(recovery_key);
+    let active_vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Vault not initialized.".to_string())?;
+
+    check_in_session_cooldown(state, &user.locked_until)?;
+
+    let normalized = Zeroizing::new(raw_key.trim().to_uppercase());
+    if normalized.is_empty() {
+        return Err("Enter your 24-character Offline Recovery Key to verify.".into());
+    }
+
+    let slot = load_slot_by_type(conn, &user.id, SlotType::RecoveryKey)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Offline Recovery Key slot is not enabled.".to_string())?;
+
+    let rec_kek = derive_key_hkdf(
+        normalized.as_bytes(),
+        &slot.salt,
+        b"drawtune-slot-recovery-v1",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let unwrapped_vmk = match unwrap_vmk(&slot, &rec_kek) {
+        Ok(k) => k,
+        Err(_) => {
+            let msg = handle_in_session_verification_failure(
+                conn,
+                state,
+                &user.id,
+                "Recovery Key Verification Failed",
+                "Offline Recovery Key",
+            )?;
+            return Err(msg);
+        }
+    };
+
+    if !constant_time_eq_bytes(unwrapped_vmk.as_ref(), active_vmk.as_ref()) {
+        let _ = insert_audit_log(
+            conn,
+            &user.id,
+            "Recovery Key Verification Failed",
+            "Session VMK Mismatch",
+            None,
+            "blocked",
+        );
+        let _ = clear_runtime_session_state(state);
+        return Err("Active session key mismatch. Vault locked for safety.".into());
+    }
+
+    reset_failed_attempts(conn, &user.id).map_err(|e| e.to_string())?;
+    insert_audit_log(
+        conn,
+        &user.id,
+        "Recovery Key Verified",
+        "Offline Recovery Key",
+        None,
+        "verified",
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn verify_recovery_key(
+    app: AppHandle,
+    recovery_key: String,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<(), String> {
+    ensure_vmk_present(&state)?;
+    let conn = open_db_with_sealed_key(&app)?;
+    verify_recovery_key_with_deps(&state, &conn, recovery_key)
+}
+
+fn validate_behavioral_modality_name(modality: &str) -> Result<(), String> {
+    match modality {
+        "DRAW_KINEMATIC" | "RHYTHM_TAP" | "MELODY_PITCH" => Ok(()),
+        _ => Err("Unsupported behavioral modality identifier.".into()),
+    }
+}
+
+fn compute_safe_policy_after_removal(
+    current_policy: &str,
+    remaining_modalities: &[String],
+) -> Result<Option<String>, String> {
+    if remaining_modalities.is_empty() {
+        return Err(
+            "Cannot remove the last enrolled behavioral template while behavioral lock policy is active. Enroll another behavioral template first; Master Password, Backup PIN, and Recovery Key remain active fallbacks."
+                .into(),
+        );
+    }
+
+    let (pref, rhythm) = parse_policy(current_policy);
+    let has_draw = remaining_modalities.iter().any(|m| m == "DRAW_KINEMATIC");
+    let has_tap = remaining_modalities.iter().any(|m| m == "RHYTHM_TAP");
+    let has_mic = remaining_modalities.iter().any(|m| m == "MELODY_PITCH");
+    let has_any_rhythm = has_tap || has_mic;
+    let preferred_rhythm = if rhythm == "melody_mic" && has_mic {
+        "melody_mic"
+    } else if has_tap {
+        "tap_rhythm"
+    } else {
+        "melody_mic"
+    };
+    let active_rhythm_ok =
+        (rhythm == "tap_rhythm" && has_tap) || (rhythm == "melody_mic" && has_mic);
+
+    let adapted = match pref.as_str() {
+        "both" => {
+            if !has_draw && has_any_rhythm {
+                Some(format!("rhythm:{preferred_rhythm}"))
+            } else if has_draw && !has_any_rhythm {
+                Some(format!("draw:{rhythm}"))
+            } else if has_draw && has_any_rhythm && !active_rhythm_ok {
+                Some(format!("both:{preferred_rhythm}"))
+            } else {
+                None
+            }
+        }
+        "draw" => {
+            if !has_draw && has_any_rhythm {
+                Some(format!("rhythm:{preferred_rhythm}"))
+            } else {
+                None
+            }
+        }
+        "rhythm" => {
+            if !active_rhythm_ok {
+                if has_any_rhythm {
+                    Some(format!("rhythm:{preferred_rhythm}"))
+                } else if has_draw {
+                    Some(format!("draw:{rhythm}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    Ok(adapted)
+}
+
+pub fn remove_behavioral_modality_with_deps(
+    state: &VaultRuntimeState,
+    conn: &mut Connection,
+    modality: &str,
+) -> Result<RemoveBehavioralResponse, String> {
+    validate_behavioral_modality_name(modality)?;
+    let _vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Vault not initialized.".to_string())?;
+
+    let enrolled = list_enrolled_modalities(conn, &user.id).map_err(|e| e.to_string())?;
+    if !enrolled.iter().any(|m| m == modality) {
+        return Err("Selected behavioral template is not currently enrolled.".into());
+    }
+
+    let remaining: Vec<String> = enrolled.into_iter().filter(|m| m != modality).collect();
+    let next_policy = compute_safe_policy_after_removal(&user.auth_policy_mode, &remaining)?;
+
+    remove_behavioral_template_transactional(conn, &user.id, modality, next_policy.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let enrolled_modalities = list_enrolled_modalities(conn, &user.id).map_err(|e| e.to_string())?;
+    let vault_state = get_vault_state_with_conn(conn, state)?;
+    Ok(RemoveBehavioralResponse {
+        enrolled_modalities,
+        vault_state,
+    })
+}
+
+#[tauri::command]
+pub fn remove_behavioral_modality(
+    app: AppHandle,
+    modality: String,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<RemoveBehavioralResponse, String> {
+    ensure_vmk_present(&state)?;
+    let mut conn = open_db_with_sealed_key(&app)?;
+    remove_behavioral_modality_with_deps(&state, &mut conn, &modality)
+}
+
+pub fn update_session_settings_with_deps(
+    state: &VaultRuntimeState,
+    conn: &Connection,
+    idle_timeout_minutes: i64,
+) -> Result<VaultStateResponse, String> {
+    let _vmk = require_active_session_at(state, Some(conn), now_unix_secs(), true)?;
+    if idle_timeout_minutes != 0 && !(1..=240).contains(&idle_timeout_minutes) {
+        return Err(
+            "Idle auto-lock timeout must be 0 (disabled) or between 1 and 240 minutes.".into(),
+        );
+    }
+
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Vault not initialized.".to_string())?;
+
+    update_idle_timeout(conn, &user.id, idle_timeout_minutes).map_err(|e| e.to_string())?;
+    {
+        let mut timeout_guard = state
+            .idle_timeout_minutes
+            .lock()
+            .map_err(|_| "Idle timeout mutex poisoned".to_string())?;
+        *timeout_guard = Some(idle_timeout_minutes);
+    }
+    let detail = if idle_timeout_minutes == 0 {
+        "Auto-Lock Disabled".to_string()
+    } else {
+        format!("{idle_timeout_minutes} min Idle")
+    };
+    let _ = insert_audit_log(
+        conn,
+        &user.id,
+        "Session Settings Updated",
+        &detail,
+        None,
+        "verified",
+    );
+
+    get_vault_state_with_conn(conn, state)
+}
+
+#[tauri::command]
+pub fn update_session_settings(
+    app: AppHandle,
+    payload: UpdateSessionSettingsPayload,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<VaultStateResponse, String> {
+    ensure_vmk_present(&state)?;
+    let conn = open_db_with_sealed_key(&app)?;
+    update_session_settings_with_deps(&state, &conn, payload.idle_timeout_minutes)
+}
+
+pub fn logout_session_with_deps(
+    state: &VaultRuntimeState,
+    conn_opt: Option<&Connection>,
+) -> Result<(), String> {
+    let user_id_opt = clear_runtime_session_state(state)?;
+    if let (Some(conn), Some(uid)) = (conn_opt, user_id_opt) {
+        let _ = insert_audit_log(
+            conn,
+            &uid,
+            "User Logged Out",
+            "Explicit Session Logout",
+            None,
+            "verified",
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn logout_session(
+    app: AppHandle,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<(), String> {
+    let user_id_opt = clear_runtime_session_state(&state)?;
+    if let Some(uid) = user_id_opt {
+        if let Ok(conn) = open_db_with_sealed_key(&app) {
+            let _ = insert_audit_log(
+                &conn,
+                &uid,
+                "User Logged Out",
+                "Explicit Session Logout",
+                None,
+                "verified",
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1424,7 +2015,13 @@ mod tests {
         }
 
         // Establishing a new account/behavioral session must wipe stale OTP proof
-        establish_runtime_session(&state, vmk.clone(), uid.clone()).unwrap();
+        establish_runtime_session(
+            &state,
+            vmk.clone(),
+            uid.clone(),
+            DEFAULT_IDLE_TIMEOUT_MINUTES,
+        )
+        .unwrap();
         assert!(state.verified_otp_reset.lock().unwrap().is_none());
 
         // Seed stale proof again, lock, and unlock via credential command helper
@@ -1469,7 +2066,13 @@ mod tests {
         .unwrap();
 
         let state = VaultRuntimeState::default();
-        establish_runtime_session(&state, vmk.clone(), uid.clone()).unwrap();
+        establish_runtime_session(
+            &state,
+            vmk.clone(),
+            uid.clone(),
+            DEFAULT_IDLE_TIMEOUT_MINUTES,
+        )
+        .unwrap();
 
         let mut vault_dir = std::env::temp_dir();
         vault_dir.push(format!("dtv_cmd_integrity_{}", generate_hex_id()));
@@ -1575,5 +2178,398 @@ mod tests {
         assert!(preview_huge_err.contains("25 MiB"));
 
         let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    fn setup_full_test_vault() -> (
+        Connection,
+        VaultRuntimeState,
+        String,
+        Zeroizing<[u8; 32]>,
+        String,
+    ) {
+        let mut conn = open_encrypted_vault_db(
+            ":memory:",
+            "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'",
+        )
+        .unwrap();
+        let vmk = generate_vmk();
+        let pw_salt = generate_salt();
+        let pw_kek = derive_key_argon2id(b"OriginalPass#2026", &pw_salt).unwrap();
+        let slot_pw = wrap_vmk(SlotType::MasterPassword, &pw_kek, pw_salt, &vmk).unwrap();
+
+        let pin_salt = generate_salt();
+        let pin_kek = derive_key_argon2id(b"123456", &pin_salt).unwrap();
+        let slot_pin = wrap_vmk(SlotType::BackupPin, &pin_kek, pin_salt, &vmk).unwrap();
+
+        let rec_key = "A2BCD3EFG4HJK5LMN6PQR7ST".to_string();
+        let rec_salt = generate_salt();
+        let rec_kek =
+            derive_key_hkdf(rec_key.as_bytes(), &rec_salt, b"drawtune-slot-recovery-v1").unwrap();
+        let slot_rec = wrap_vmk(SlotType::RecoveryKey, &rec_kek, rec_salt, &vmk).unwrap();
+
+        let hw_salt = generate_salt();
+        let hw_kek = derive_key_hkdf(&[7u8; 32], &hw_salt, b"drawtune-slot-hardware-v1").unwrap();
+        let slot_hw = wrap_vmk(SlotType::HardwareBehavioral, &hw_kek, hw_salt, &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "both:tap_rhythm",
+            &[slot_pw, slot_hw, slot_pin, slot_rec],
+        )
+        .unwrap();
+
+        let state = VaultRuntimeState::default();
+        establish_runtime_session(&state, vmk.clone(), uid.clone(), DEFAULT_IDLE_TIMEOUT_MINUTES)
+            .unwrap();
+        (conn, state, uid, vmk, rec_key)
+    }
+
+    #[test]
+    fn master_password_rotation_rewraps_same_vmk_preserves_other_slots_and_decrypts_existing_blobs() {
+        let (mut conn, state, uid, vmk, rec_key) = setup_full_test_vault();
+        let mut vault_dir = std::env::temp_dir();
+        vault_dir.push(format!("dtv_pw_rotate_{}", generate_hex_id()));
+        let secret_doc = b"%PDF-1.7\nEncrypted before password rotation";
+        let enc = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, secret_doc).unwrap();
+        let enc_name = encrypt_metadata_string(&vmk, b"DTV1_META_NAME", "legacy.pdf").unwrap();
+        let enc_path = encrypt_metadata_string(&vmk, b"DTV1_META_PATH", "legacy.pdf").unwrap();
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-rot".into(),
+                user_id: uid.clone(),
+                media_type: "document".into(),
+                encrypted_filename: enc_name,
+                encrypted_original_path: enc_path,
+                vault_blob_uuid: enc.blob_uuid,
+                original_size_bytes: enc.original_size_bytes as i64,
+                sha256_plaintext_tag: enc.sha256_plaintext_hex,
+                locked_at: "1700000000".into(),
+            },
+        )
+        .unwrap();
+
+        // Wrong current password rejected
+        assert!(change_master_password_with_deps(
+            &state,
+            &mut conn,
+            ChangeMasterPasswordPayload {
+                current_password: "WrongPassword#2026".into(),
+                new_password: "RotatedStrongPass#2026".into(),
+            },
+        )
+        .is_err());
+
+        // Short new password rejected
+        assert!(change_master_password_with_deps(
+            &state,
+            &mut conn,
+            ChangeMasterPasswordPayload {
+                current_password: "OriginalPass#2026".into(),
+                new_password: "short".into(),
+            },
+        )
+        .is_err());
+
+        // Valid rotation succeeds
+        change_master_password_with_deps(
+            &state,
+            &mut conn,
+            ChangeMasterPasswordPayload {
+                current_password: "OriginalPass#2026".into(),
+                new_password: "RotatedStrongPass#2026".into(),
+            },
+        )
+        .unwrap();
+
+        // Old password fails; new password unlocks; pre-existing blob still decrypts cleanly
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "OriginalPass#2026".into(),
+            },
+            &state,
+        )
+        .is_err());
+
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "RotatedStrongPass#2026".into(),
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+
+        let exported = export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-rot").unwrap();
+        assert_eq!(exported.as_slice(), secret_doc);
+
+        // Other slots (PIN & Recovery Key) remain preserved
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "pin".into(),
+                secret: "123456".into(),
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "recovery_key".into(),
+                secret: rec_key,
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn backup_pin_rotation_rewraps_same_vmk_and_preserves_password_and_recovery_slots() {
+        let (mut conn, state, _uid, _vmk, rec_key) = setup_full_test_vault();
+
+        // Invalid new PIN format rejected
+        assert!(change_backup_pin_with_deps(
+            &state,
+            &mut conn,
+            ChangeBackupPinPayload {
+                current_pin: "123456".into(),
+                new_pin: "12ab56".into(),
+            },
+        )
+        .is_err());
+
+        // Wrong current PIN rejected
+        assert!(change_backup_pin_with_deps(
+            &state,
+            &mut conn,
+            ChangeBackupPinPayload {
+                current_pin: "000000".into(),
+                new_pin: "654321".into(),
+            },
+        )
+        .is_err());
+
+        // Valid rotation succeeds
+        change_backup_pin_with_deps(
+            &state,
+            &mut conn,
+            ChangeBackupPinPayload {
+                current_pin: "123456".into(),
+                new_pin: "654321".into(),
+            },
+        )
+        .unwrap();
+
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "pin".into(),
+                secret: "123456".into(),
+            },
+            &state,
+        )
+        .is_err());
+
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "pin".into(),
+                secret: "654321".into(),
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+
+        // Password and Recovery Key remain untouched
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "OriginalPass#2026".into(),
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+
+        clear_runtime_session_state(&state).unwrap();
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "recovery_key".into(),
+                secret: rec_key,
+            },
+            &state,
+        )
+        .unwrap()
+        .is_unlocked);
+    }
+
+    #[test]
+    fn recovery_key_verification_validates_without_modifying_slot_or_leaking_secrets() {
+        let (conn, state, uid, _vmk, rec_key) = setup_full_test_vault();
+        let before = load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .unwrap();
+
+        verify_recovery_key_with_deps(&state, &conn, rec_key.clone()).unwrap();
+
+        // Wrong recovery key fails cleanly and enforces lockout after 5 consecutive misses
+        for _ in 0..4 {
+            let err =
+                verify_recovery_key_with_deps(&state, &conn, "WRONGKEYWRONGKEYWRONGKEY".into())
+                    .unwrap_err();
+            assert!(!err.contains(&rec_key));
+        }
+        let fifth_err =
+            verify_recovery_key_with_deps(&state, &conn, "WRONGKEYWRONGKEYWRONGKEY".into())
+                .unwrap_err();
+        assert!(fifth_err.contains("locked"));
+        assert!(require_unlocked_vmk(&state).is_err());
+
+        let after = load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.salt, after.salt);
+        assert_eq!(before.nonce, after.nonce);
+        assert_eq!(before.ciphertext, after.ciphertext);
+
+        let logs = list_audit_log_records(&conn, &uid).unwrap();
+        assert!(logs.iter().any(|l| l.event_type == "Recovery Key Verified"));
+        for log in &logs {
+            assert!(!log.auth_method_used.contains(&rec_key));
+        }
+    }
+
+    #[test]
+    fn behavioral_removal_checks_policy_blocks_last_template_and_preserves_fallbacks() {
+        let (mut conn, state, uid, _vmk, _rec_key) = setup_full_test_vault();
+        upsert_behavioral_template(&mut conn, &uid, "DRAW_KINEMATIC", b"s1", b"c1", b"k1").unwrap();
+        upsert_behavioral_template(&mut conn, &uid, "RHYTHM_TAP", b"s2", b"c2", b"k2").unwrap();
+
+        // Policy is "both:tap_rhythm"; removing DRAW_KINEMATIC safely adapts policy to "rhythm:tap_rhythm"
+        let res = remove_behavioral_modality_with_deps(&state, &mut conn, "DRAW_KINEMATIC").unwrap();
+        assert_eq!(res.enrolled_modalities, vec!["RHYTHM_TAP".to_string()]);
+        assert_eq!(res.vault_state.posture.behavioral_preference, "rhythm");
+        assert_eq!(res.vault_state.posture.rhythmic_modality, "tap_rhythm");
+
+        // Attempting to remove the last remaining template (RHYTHM_TAP) must reject cleanly
+        let err = remove_behavioral_modality_with_deps(&state, &mut conn, "RHYTHM_TAP").unwrap_err();
+        assert!(err.contains("last enrolled behavioral template"));
+        assert_eq!(
+            list_enrolled_modalities(&conn, &uid).unwrap(),
+            vec!["RHYTHM_TAP".to_string()]
+        );
+
+        // Fallback slots stay intact
+        assert!(load_slot_by_type(&conn, &uid, SlotType::MasterPassword)
+            .unwrap()
+            .is_some());
+        assert!(load_slot_by_type(&conn, &uid, SlotType::BackupPin)
+            .unwrap()
+            .is_some());
+        assert!(load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn idle_timeout_expiry_and_logout_clear_runtime_state_while_preserving_vault_data() {
+        let (conn, state, uid, vmk, _rec_key) = setup_full_test_vault();
+
+        // Validate idle timeout bounds
+        assert!(update_session_settings_with_deps(&state, &conn, -1).is_err());
+        assert!(update_session_settings_with_deps(&state, &conn, 241).is_err());
+        let updated_state = update_session_settings_with_deps(&state, &conn, 5).unwrap();
+        assert_eq!(updated_state.idle_timeout_minutes, 5);
+
+        // Advance time beyond 5 minutes -> protected command must fail & auto-lock session
+        let future_secs = now_unix_secs() + 301;
+        let expired_err =
+            require_active_session_at(&state, Some(&conn), future_secs, true).unwrap_err();
+        assert!(expired_err.contains("inactivity"));
+        assert!(state.active_vmk.lock().unwrap().is_none());
+        assert!(state.active_user_id.lock().unwrap().is_none());
+        let logs = list_audit_log_records(&conn, &uid).unwrap();
+        assert!(logs
+            .iter()
+            .any(|l| l.event_type == "Vault Auto-Locked (Idle)" && l.status == "verified"));
+
+        // Re-establish session with disabled idle timeout (0) and test explicit logout
+        establish_runtime_session(&state, vmk, uid.clone(), 0).unwrap();
+        update_session_settings_with_deps(&state, &conn, 0).unwrap();
+        assert!(
+            require_active_session_at(&state, Some(&conn), now_unix_secs() + 10_000, true).is_ok()
+        );
+
+        {
+            *state.verified_otp_reset.lock().unwrap() =
+                Some(("maya@studio.local".into(), now_unix_secs() + 300));
+        }
+        logout_session_with_deps(&state, Some(&conn)).unwrap();
+
+        assert!(state.active_vmk.lock().unwrap().is_none());
+        assert!(state.active_user_id.lock().unwrap().is_none());
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+        assert!(state.last_activity_unix.lock().unwrap().is_none());
+        assert!(state.idle_timeout_minutes.lock().unwrap().is_none());
+
+        // User, slots, and DB records remain completely preserved after logout
+        assert!(load_primary_user(&conn).unwrap().is_some());
+        assert_eq!(load_enabled_slot_types(&conn, &uid).unwrap().len(), 4);
+        let post_logout_logs = list_audit_log_records(&conn, &uid).unwrap();
+        assert!(post_logout_logs
+            .iter()
+            .any(|l| l.event_type == "User Logged Out"));
+    }
+
+    #[test]
+    fn failed_db_update_during_password_rotation_leaves_original_slot_intact() {
+        let (mut conn, state, uid, _vmk, _rec_key) = setup_full_test_vault();
+        let before = load_slot_by_type(&conn, &uid, SlotType::MasterPassword)
+            .unwrap()
+            .unwrap();
+
+        // Simulate DB write failure inside transactional slot rotation
+        conn.execute_batch(
+            "CREATE TRIGGER fail_slot_update BEFORE UPDATE ON auth_slots BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )
+        .unwrap();
+
+        let err = change_master_password_with_deps(
+            &state,
+            &mut conn,
+            ChangeMasterPasswordPayload {
+                current_password: "OriginalPass#2026".into(),
+                new_password: "NewPassword#2026".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("Failed to persist updated Master Password slot"));
+
+        let after = load_slot_by_type(&conn, &uid, SlotType::MasterPassword)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.salt, after.salt);
+        assert_eq!(before.nonce, after.nonce);
+        assert_eq!(before.ciphertext, after.ciphertext);
     }
 }

@@ -9,6 +9,8 @@ use crate::crypto::key_slots::{SealedKeySlot, SlotType};
 use crate::os::keystore::OsSecurityProvider;
 use crate::vault::file_ops::{bytes_to_hex, generate_hex_id};
 
+pub const DEFAULT_IDLE_TIMEOUT_MINUTES: i64 = 15;
+
 #[derive(Debug, Clone)]
 pub struct UserRecord {
     pub id: String,
@@ -17,6 +19,7 @@ pub struct UserRecord {
     pub auth_policy_mode: String,
     pub failed_attempts: i64,
     pub locked_until: Option<String>,
+    pub idle_timeout_minutes: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +98,7 @@ pub fn open_encrypted_vault_db(path: &str, hex_db_key: &str) -> Result<Connectio
             auth_policy_mode TEXT NOT NULL,
             failed_attempts INTEGER NOT NULL DEFAULT 0,
             locked_until TEXT,
+            idle_timeout_minutes INTEGER NOT NULL DEFAULT 15,
             created_at TEXT NOT NULL
         );
 
@@ -153,7 +157,22 @@ pub fn open_encrypted_vault_db(path: &str, hex_db_key: &str) -> Result<Connectio
         );
         ",
     )?;
+    ensure_user_idle_timeout_column(&conn)?;
     Ok(conn)
+}
+
+fn ensure_user_idle_timeout_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+    let col_names = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<String>>>()?;
+    if !col_names.iter().any(|c| c == "idle_timeout_minutes") {
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN idle_timeout_minutes INTEGER NOT NULL DEFAULT 15",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn slot_type_to_str(slot: SlotType) -> &'static str {
@@ -188,9 +207,17 @@ pub fn create_user_and_slots(
     let now = now_iso_like();
 
     tx.execute(
-        "INSERT INTO users (id, email, display_name, kdf_salt, auth_policy_mode, failed_attempts, locked_until, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6)",
-        params![user_id, email, display_name, &slots[0].salt[..], auth_policy_mode, now],
+        "INSERT INTO users (id, email, display_name, kdf_salt, auth_policy_mode, failed_attempts, locked_until, idle_timeout_minutes, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6, ?7)",
+        params![
+            user_id,
+            email,
+            display_name,
+            &slots[0].salt[..],
+            auth_policy_mode,
+            DEFAULT_IDLE_TIMEOUT_MINUTES,
+            now
+        ],
     )?;
 
     for slot in slots {
@@ -224,7 +251,7 @@ pub fn create_user_and_slots(
 
 pub fn load_primary_user(conn: &Connection) -> Result<Option<UserRecord>> {
     conn.query_row(
-        "SELECT id, email, display_name, auth_policy_mode, failed_attempts, locked_until FROM users LIMIT 1",
+        "SELECT id, email, display_name, auth_policy_mode, failed_attempts, locked_until, idle_timeout_minutes FROM users LIMIT 1",
         [],
         |row| {
             Ok(UserRecord {
@@ -234,6 +261,7 @@ pub fn load_primary_user(conn: &Connection) -> Result<Option<UserRecord>> {
                 auth_policy_mode: row.get(3)?,
                 failed_attempts: row.get(4)?,
                 locked_until: row.get(5)?,
+                idle_timeout_minutes: row.get(6)?,
             })
         },
     )
@@ -448,9 +476,9 @@ pub fn update_auth_slot(conn: &Connection, user_id: &str, slot: &SealedKeySlot) 
     combined_wrapped.extend_from_slice(&slot.ciphertext);
     let now = now_iso_like();
 
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE auth_slots SET wrapped_vmk = ?1, salt_or_iv = ?2, updated_at = ?3
-         WHERE user_id = ?4 AND slot_type = ?5",
+         WHERE user_id = ?4 AND slot_type = ?5 AND is_enabled = 1",
         params![
             combined_wrapped,
             &slot.salt[..],
@@ -459,6 +487,37 @@ pub fn update_auth_slot(conn: &Connection, user_id: &str, slot: &SealedKeySlot) 
             slot_type_to_str(slot.slot_type)
         ],
     )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Atomically rotates an authentication slot, clears failed attempt counters,
+/// and writes an audit log inside a single SQLCipher transaction.
+pub fn update_auth_slot_transactional(
+    conn: &mut Connection,
+    user_id: &str,
+    slot: &SealedKeySlot,
+    audit_event: &str,
+    audit_method: &str,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    update_auth_slot(&tx, user_id, slot)?;
+    reset_failed_attempts(&tx, user_id)?;
+    insert_audit_log(&tx, user_id, audit_event, audit_method, None, "verified")?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn update_idle_timeout(conn: &Connection, user_id: &str, minutes: i64) -> Result<()> {
+    let updated = conn.execute(
+        "UPDATE users SET idle_timeout_minutes = ?1 WHERE id = ?2",
+        params![minutes, user_id],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 
@@ -533,6 +592,53 @@ pub fn list_enrolled_modalities(conn: &Connection, user_id: &str) -> Result<Vec<
     rows.collect()
 }
 
+pub fn delete_behavioral_template(
+    conn: &Connection,
+    user_id: &str,
+    modality: &str,
+) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM behavioral_templates WHERE user_id = ?1 AND modality = ?2",
+        params![user_id, modality],
+    )
+}
+
+/// Atomically deletes a single behavioral template, applies a safe updated behavioral
+/// policy if needed, and logs the change without modifying key slots.
+pub fn remove_behavioral_template_transactional(
+    conn: &mut Connection,
+    user_id: &str,
+    modality: &str,
+    next_policy: Option<&str>,
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let deleted = delete_behavioral_template(&tx, user_id, modality)?;
+    if deleted == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    if let Some(policy) = next_policy {
+        update_auth_policy(&tx, user_id, policy)?;
+        insert_audit_log(
+            &tx,
+            user_id,
+            "Behavioral Policy Adapted",
+            policy,
+            None,
+            "verified",
+        )?;
+    }
+    insert_audit_log(
+        &tx,
+        user_id,
+        "Behavioral Template Removed",
+        modality,
+        None,
+        "verified",
+    )?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +692,197 @@ mod tests {
         let items = list_vault_item_records(&conn, &uid).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "item-keep");
+    }
+
+    #[test]
+    fn migrates_legacy_users_table_with_idle_timeout_and_preserves_data() {
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!("dtv_migration_{}.sqlite", generate_hex_id()));
+        let path_str = db_path.to_str().unwrap();
+        let db_key = "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'";
+
+        // Create legacy schema without `idle_timeout_minutes`
+        {
+            let legacy = Connection::open(path_str).unwrap();
+            legacy.pragma_update(None, "key", db_key).unwrap();
+            legacy
+                .execute_batch(
+                    "
+                    PRAGMA foreign_keys = ON;
+                    CREATE TABLE users (
+                        id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        display_name TEXT NOT NULL,
+                        kdf_salt BLOB NOT NULL,
+                        auth_policy_mode TEXT NOT NULL,
+                        failed_attempts INTEGER NOT NULL DEFAULT 0,
+                        locked_until TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE auth_slots (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        slot_type TEXT NOT NULL,
+                        wrapped_vmk BLOB NOT NULL,
+                        salt_or_iv BLOB NOT NULL,
+                        is_enabled INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE behavioral_templates (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        modality TEXT NOT NULL,
+                        encrypted_projection_seed BLOB NOT NULL,
+                        encrypted_centroid_vec BLOB NOT NULL,
+                        calibration_stats BLOB NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 1,
+                        enrolled_at TEXT NOT NULL
+                    );
+                    CREATE TABLE vault_folders (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        parent_folder_id TEXT REFERENCES vault_folders(id) ON DELETE CASCADE,
+                        encrypted_name TEXT NOT NULL,
+                        original_path_hash TEXT NOT NULL,
+                        locked_at TEXT NOT NULL
+                    );
+                    CREATE TABLE vault_items (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        folder_id TEXT REFERENCES vault_folders(id) ON DELETE SET NULL,
+                        media_type TEXT NOT NULL,
+                        encrypted_filename TEXT NOT NULL,
+                        encrypted_original_path TEXT NOT NULL,
+                        vault_blob_uuid TEXT NOT NULL UNIQUE,
+                        original_size_bytes INTEGER NOT NULL,
+                        sha256_plaintext_tag TEXT NOT NULL,
+                        is_favorite INTEGER NOT NULL DEFAULT 0,
+                        locked_at TEXT NOT NULL
+                    );
+                    CREATE TABLE audit_logs (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        event_type TEXT NOT NULL,
+                        auth_method_used TEXT NOT NULL,
+                        confidence_score REAL,
+                        status TEXT NOT NULL,
+                        timestamp TEXT NOT NULL
+                    );
+                    INSERT INTO users (id, email, display_name, kdf_salt, auth_policy_mode, failed_attempts, locked_until, created_at)
+                    VALUES ('u-legacy', 'maya@studio.local', 'Maya Lin', X'0102030405060708090a0b0c0d0e0f10', 'both:tap_rhythm', 0, NULL, '1700000000');
+                    INSERT INTO vault_items (id, user_id, folder_id, media_type, encrypted_filename, encrypted_original_path, vault_blob_uuid, original_size_bytes, sha256_plaintext_tag, is_favorite, locked_at)
+                    VALUES ('itm-legacy', 'u-legacy', NULL, 'photo', 'enc_n', 'enc_p', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 512, 'bbbb', 0, '1700000000');
+                    ",
+                )
+                .unwrap();
+        }
+
+        // Re-open via production opener -> should migrate safely and keep all existing data
+        let migrated = open_encrypted_vault_db(path_str, db_key).unwrap();
+        let user = load_primary_user(&migrated).unwrap().unwrap();
+        assert_eq!(user.id, "u-legacy");
+        assert_eq!(user.idle_timeout_minutes, DEFAULT_IDLE_TIMEOUT_MINUTES);
+        let items = list_vault_item_records(&migrated, "u-legacy").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "itm-legacy");
+
+        drop(migrated);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn transactional_slot_update_rolls_back_on_db_failure_without_corrupting_slot() {
+        let mut conn = open_encrypted_vault_db(
+            ":memory:",
+            "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'",
+        )
+        .unwrap();
+        let vmk = generate_vmk();
+        let orig_kek = Zeroizing::new([0x11u8; 32]);
+        let orig_slot = wrap_vmk(SlotType::MasterPassword, &orig_kek, [1u8; 16], &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "draw:tap_rhythm",
+            &[orig_slot.clone()],
+        )
+        .unwrap();
+
+        // Install a failing trigger on audit_logs so transaction aborts AFTER update_auth_slot executes
+        conn.execute_batch(
+            "CREATE TRIGGER abort_audit_insert BEFORE INSERT ON audit_logs BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END;",
+        )
+        .unwrap();
+
+        let new_kek = Zeroizing::new([0x99u8; 32]);
+        let new_slot = wrap_vmk(SlotType::MasterPassword, &new_kek, [2u8; 16], &vmk).unwrap();
+        let res = update_auth_slot_transactional(
+            &mut conn,
+            &uid,
+            &new_slot,
+            "Master Password Changed",
+            "Master Password Slot",
+        );
+        assert!(res.is_err());
+
+        // Original slot must remain completely intact and decryptable with original KEK
+        let loaded = load_slot_by_type(&conn, &uid, SlotType::MasterPassword)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.salt, [1u8; 16]);
+        assert_eq!(loaded.ciphertext, orig_slot.ciphertext);
+    }
+
+    #[test]
+    fn deletes_only_selected_behavioral_template_and_preserves_other_slots() {
+        let mut conn = open_encrypted_vault_db(
+            ":memory:",
+            "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'",
+        )
+        .unwrap();
+        let vmk = generate_vmk();
+        let kek = Zeroizing::new([0x22u8; 32]);
+        let pw_slot = wrap_vmk(SlotType::MasterPassword, &kek, [1u8; 16], &vmk).unwrap();
+        let pin_slot = wrap_vmk(SlotType::BackupPin, &kek, [2u8; 16], &vmk).unwrap();
+        let rec_slot = wrap_vmk(SlotType::RecoveryKey, &kek, [3u8; 16], &vmk).unwrap();
+
+        let uid = create_user_and_slots(
+            &mut conn,
+            "maya@studio.local",
+            "Maya Lin",
+            "both:tap_rhythm",
+            &[pw_slot, pin_slot, rec_slot],
+        )
+        .unwrap();
+
+        upsert_behavioral_template(&mut conn, &uid, "DRAW_KINEMATIC", b"s1", b"c1", b"k1").unwrap();
+        upsert_behavioral_template(&mut conn, &uid, "RHYTHM_TAP", b"s2", b"c2", b"k2").unwrap();
+
+        let removed = remove_behavioral_template_transactional(
+            &mut conn,
+            &uid,
+            "DRAW_KINEMATIC",
+            Some("rhythm:tap_rhythm"),
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+
+        let remaining = list_enrolled_modalities(&conn, &uid).unwrap();
+        assert_eq!(remaining, vec!["RHYTHM_TAP".to_string()]);
+        assert_eq!(
+            load_primary_user(&conn).unwrap().unwrap().auth_policy_mode,
+            "rhythm:tap_rhythm"
+        );
+        assert!(load_slot_by_type(&conn, &uid, SlotType::MasterPassword)
+            .unwrap()
+            .is_some());
+        assert!(load_slot_by_type(&conn, &uid, SlotType::BackupPin)
+            .unwrap()
+            .is_some());
+        assert!(load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .is_some());
     }
 }
