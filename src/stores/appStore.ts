@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import {
   BackendUnavailableError,
+  changeBackupPin as ipcChangeBackupPin,
+  changeMasterPassword as ipcChangeMasterPassword,
   deleteVaultItem,
   enrollBehavioralModality,
   fetchAuditLogs,
@@ -10,11 +12,15 @@ import {
   importFilesToVault,
   initializeZeroKnowledgeAccount,
   isTauriRuntime,
+  logoutVaultSession,
   MAX_SAFE_VAULT_FILE_BYTES,
+  removeBehavioralModality as ipcRemoveBehavioralModality,
   sealVaultSession,
   unlockVaultWithBehavioral,
   unlockVaultWithCredential,
   updateSecurityPreferences,
+  updateSessionSettings,
+  verifyRecoveryKey as ipcVerifyRecoveryKey,
   type ImportFilePayload,
   type InitAccountPayload,
 } from '@/services/tauriIpc';
@@ -26,6 +32,7 @@ import {
   type NavSection,
   type RhythmicModality,
   type SecurityPosture,
+  type SessionEndedReason,
   type UnlockCredentialMethod,
   type VaultItemSummary,
   type VaultStateResponse,
@@ -52,6 +59,8 @@ interface AppState {
   vaultExists: boolean;
   isVaultUnlocked: boolean;
   lockConfirmationFailed: boolean;
+  sessionEndedReason: SessionEndedReason;
+  idleTimeoutMinutes: number;
   showOnboarding: boolean;
   displayName: string | null;
   emailMasked: string | null;
@@ -103,7 +112,14 @@ interface AppState {
   unlockWithCredential: (method: UnlockCredentialMethod, secret: string) => Promise<boolean>;
   unlockWithBehavioral: (sample: BehavioralSamplePayload) => Promise<boolean>;
   enrollBehavioralSamples: (samples: BehavioralSamplePayload[]) => Promise<boolean>;
-  lockVault: () => Promise<void>;
+  removeBehavioralModality: (modality: string) => Promise<boolean>;
+  changeMasterPassword: (currentPassword: string, newPassword: string) => Promise<boolean>;
+  changeBackupPin: (currentPin: string, newPin: string) => Promise<boolean>;
+  verifyRecoveryKey: (recoveryKey: string) => Promise<boolean>;
+  updateSessionIdleTimeout: (minutes: number) => Promise<boolean>;
+  lockVault: (options?: { reason?: 'manual' | 'idle' }) => Promise<void>;
+  logoutVault: () => Promise<void>;
+  handleExpiredBackendSession: (reasonMessage?: string) => void;
   importFiles: (files: ImportFilePayload[]) => Promise<boolean>;
   removeItem: (itemId: string) => Promise<boolean>;
   saveSecurityPreferences: (
@@ -134,8 +150,18 @@ function applyVaultStateToStore(stateResp: VaultStateResponse): Partial<AppState
     totalEncryptedBytes: stateResp.totalEncryptedBytes,
     failedAttempts: stateResp.failedAttempts,
     lockedUntil: stateResp.lockedUntil,
+    idleTimeoutMinutes:
+      typeof stateResp.idleTimeoutMinutes === 'number'
+        ? stateResp.idleTimeoutMinutes
+        : 15,
     posture: stateResp.posture,
   };
+}
+
+function isSessionInvalidatedError(msg: string): boolean {
+  return /session expired due to inactivity|vault locked for \d+s|vault locked for 60 seconds|vault locked for safety|vault is locked/i.test(
+    msg,
+  );
 }
 
 function extractErrorMessage(err: unknown): string {
@@ -168,6 +194,61 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ isSpeaking: started });
   };
 
+  const applySessionCleared = (
+    reason: SessionEndedReason,
+    options?: {
+      clearAccountBadge?: boolean;
+      errorMessage?: string | null;
+      guidanceEvent?: AuraGuidanceEvent;
+    },
+  ) => {
+    getVoiceEngine().stop();
+    const guidanceEvent = options?.guidanceEvent ?? 'VAULT_LOCKED';
+    const caption = getSafeGuidanceMessage(guidanceEvent);
+    set((prev) => ({
+      isVaultUnlocked: false,
+      lockConfirmationFailed: false,
+      sessionEndedReason: reason,
+      displayName: options?.clearAccountBadge ? null : prev.displayName,
+      emailMasked: options?.clearAccountBadge ? null : prev.emailMasked,
+      enrolledModalities: options?.clearAccountBadge ? [] : prev.enrolledModalities,
+      stealthBlur: options?.clearAccountBadge ? false : prev.stealthBlur,
+      activeSection: 'dashboard',
+      navHistory: ['dashboard'],
+      navIndex: 0,
+      invalidRoute: null,
+      items: [],
+      auditLogs: [],
+      lastNotice: null,
+      stepUpPrompt: null,
+      actionError: options?.errorMessage ?? null,
+      isBusy: false,
+      isSpeaking: false,
+      auraState: options?.errorMessage ? 'retry' : 'idle',
+      auraMessage: caption,
+      captionVisible: true,
+      activeGuidanceEvent: guidanceEvent,
+    }));
+  };
+
+  const handleProtectedMutationError = (err: unknown) => {
+    const msg = extractErrorMessage(err);
+    if (isSessionInvalidatedError(msg)) {
+      applySessionCleared('locked', {
+        errorMessage: msg,
+        guidanceEvent: 'SESSION_EXPIRED',
+      });
+      return;
+    }
+    set({
+      isBusy: false,
+      actionError: msg,
+      auraState: 'retry',
+      auraMessage: sanitizeSpokenText(msg),
+      captionVisible: true,
+    });
+  };
+
   return {
   activeSection: 'dashboard',
   navHistory: ['dashboard'],
@@ -177,6 +258,8 @@ export const useAppStore = create<AppState>((set, get) => {
   vaultExists: false,
   isVaultUnlocked: !isTauriRuntime(),
   lockConfirmationFailed: false,
+  sessionEndedReason: null,
+  idleTimeoutMinutes: 15,
   showOnboarding: false,
   displayName: null,
   emailMasked: null,
@@ -431,6 +514,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
       set({
         ...applyVaultStateToStore(vaultState),
+        sessionEndedReason: null,
         showOnboarding: false,
         items,
         auditLogs,
@@ -461,6 +545,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set({
         ...applyVaultStateToStore(vaultState),
         lockConfirmationFailed: false,
+        sessionEndedReason: null,
         showOnboarding: false,
         items,
         auditLogs,
@@ -504,6 +589,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set({
         ...applyVaultStateToStore(vaultState),
         lockConfirmationFailed: false,
+        sessionEndedReason: null,
         items,
         auditLogs,
         enrolledModalities,
@@ -553,6 +639,7 @@ export const useAppStore = create<AppState>((set, get) => {
         set({
           ...applyVaultStateToStore(resp.vaultState),
           lockConfirmationFailed: false,
+          sessionEndedReason: null,
           items,
           auditLogs,
           enrolledModalities,
@@ -631,18 +718,197 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       return true;
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      set({
-        isBusy: false,
-        actionError: msg,
-        auraState: 'retry',
-        auraMessage: msg,
-      });
+      handleProtectedMutationError(err);
       return false;
     }
   },
 
-  lockVault: async () => {
+  removeBehavioralModality: async (modality) => {
+    if (get().isBusy) return false;
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    set({ isBusy: true, actionError: null, lastNotice: null });
+    try {
+      const res = await ipcRemoveBehavioralModality(modality);
+      const auditLogs = await fetchAuditLogs();
+      set({
+        ...applyVaultStateToStore(res.vaultState),
+        enrolledModalities: res.enrolledModalities,
+        auditLogs,
+        isBusy: false,
+        lastNotice: 'Behavioral template removed. Password and recovery fallbacks remain active.',
+      });
+      get().triggerGuidance('BEHAVIORAL_REMOVED', { state: 'success' });
+      return true;
+    } catch (err) {
+      handleProtectedMutationError(err);
+      return false;
+    }
+  },
+
+  changeMasterPassword: async (currentPassword, newPassword) => {
+    if (get().isBusy) return false;
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    if (newPassword.length < 10) {
+      const msg = 'New Master Password must be at least 10 characters.';
+      set({ actionError: msg, lastNotice: null, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    set({
+      isBusy: true,
+      actionError: null,
+      lastNotice: null,
+      auraState: 'verifying',
+      auraMessage: 'Rewrapping existing Vault Master Key with Argon2id...',
+    });
+    try {
+      await ipcChangeMasterPassword(currentPassword, newPassword);
+      const [vaultState, auditLogs] = await Promise.all([
+        fetchVaultState(),
+        fetchAuditLogs(),
+      ]);
+      set({
+        ...applyVaultStateToStore(vaultState),
+        auditLogs,
+        isBusy: false,
+        lastNotice: 'Master Password updated. Existing encrypted files remain intact.',
+      });
+      get().triggerGuidance('PASSWORD_CHANGED', { state: 'success' });
+      return true;
+    } catch (err) {
+      handleProtectedMutationError(err);
+      return false;
+    }
+  },
+
+  changeBackupPin: async (currentPin, newPin) => {
+    if (get().isBusy) return false;
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    if (!/^\d{6}$/.test(newPin)) {
+      const msg = 'New Backup PIN must be exactly 6 digits.';
+      set({ actionError: msg, lastNotice: null, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    set({
+      isBusy: true,
+      actionError: null,
+      lastNotice: null,
+      auraState: 'verifying',
+      auraMessage: 'Rewrapping existing Vault Master Key for Backup PIN...',
+    });
+    try {
+      await ipcChangeBackupPin(currentPin, newPin);
+      const [vaultState, auditLogs] = await Promise.all([
+        fetchVaultState(),
+        fetchAuditLogs(),
+      ]);
+      set({
+        ...applyVaultStateToStore(vaultState),
+        auditLogs,
+        isBusy: false,
+        lastNotice: 'Backup PIN updated safely without re-encrypting your vault.',
+      });
+      get().triggerGuidance('PIN_CHANGED', { state: 'success' });
+      return true;
+    } catch (err) {
+      handleProtectedMutationError(err);
+      return false;
+    }
+  },
+
+  verifyRecoveryKey: async (recoveryKey) => {
+    if (get().isBusy) return false;
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    if (!recoveryKey.trim()) {
+      const msg = 'Enter your 24-character Offline Recovery Key to verify.';
+      set({ actionError: msg, lastNotice: null, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    set({
+      isBusy: true,
+      actionError: null,
+      lastNotice: null,
+      auraState: 'verifying',
+      auraMessage: 'Verifying Offline Recovery Key locally...',
+    });
+    try {
+      await ipcVerifyRecoveryKey(recoveryKey);
+      const [vaultState, auditLogs] = await Promise.all([
+        fetchVaultState(),
+        fetchAuditLogs(),
+      ]);
+      set({
+        ...applyVaultStateToStore(vaultState),
+        auditLogs,
+        isBusy: false,
+        lastNotice: 'Offline Recovery Key verified against your encrypted vault slot.',
+      });
+      get().triggerGuidance('RECOVERY_KEY_VERIFIED', { state: 'success' });
+      return true;
+    } catch (err) {
+      handleProtectedMutationError(err);
+      return false;
+    }
+  },
+
+  updateSessionIdleTimeout: async (minutes) => {
+    if (get().isBusy) return false;
+    if (!get().isVaultUnlocked || get().lockConfirmationFailed) {
+      const msg = 'Protected operations are disabled until backend session state is verified.';
+      set({ actionError: msg, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    if (minutes !== 0 && (!Number.isInteger(minutes) || minutes < 1 || minutes > 240)) {
+      const msg = 'Idle auto-lock timeout must be 0 (disabled) or between 1 and 240 minutes.';
+      set({ actionError: msg, lastNotice: null, auraState: 'retry', auraMessage: msg });
+      return false;
+    }
+    set({ isBusy: true, actionError: null, lastNotice: null });
+    try {
+      const vaultState = await updateSessionSettings(minutes);
+      const auditLogs = await fetchAuditLogs();
+      set({
+        ...applyVaultStateToStore(vaultState),
+        auditLogs,
+        isBusy: false,
+        lastNotice:
+          minutes === 0
+            ? 'Automatic idle lock disabled.'
+            : `Automatic idle lock set to ${minutes} minute(s).`,
+      });
+      get().triggerGuidance('SESSION_SETTINGS_SAVED', { state: 'success' });
+      return true;
+    } catch (err) {
+      handleProtectedMutationError(err);
+      return false;
+    }
+  },
+
+  handleExpiredBackendSession: (reasonMessage) => {
+    applySessionCleared('locked', {
+      errorMessage:
+        reasonMessage || 'Session expired due to inactivity. Unlock the vault to continue.',
+      guidanceEvent: 'SESSION_EXPIRED',
+    });
+  },
+
+  lockVault: async (options) => {
+    const isIdle = options?.reason === 'idle';
     // Immediately cancel speech and clear frontend decrypted metadata, notices,
     // and navigation history as soon as locking is requested.
     getVoiceEngine().stop();
@@ -662,22 +928,11 @@ export const useAppStore = create<AppState>((set, get) => {
     });
     try {
       await sealVaultSession();
-      set({
-        isVaultUnlocked: false,
-        lockConfirmationFailed: false,
-        activeSection: 'dashboard',
-        navHistory: ['dashboard'],
-        navIndex: 0,
-        invalidRoute: null,
-        items: [],
-        auditLogs: [],
-        lastNotice: null,
-        stepUpPrompt: null,
-        isBusy: false,
-        auraState: 'idle',
-        auraMessage: getSafeGuidanceMessage('VAULT_LOCKED'),
-        captionVisible: true,
-        activeGuidanceEvent: 'VAULT_LOCKED',
+      applySessionCleared('locked', {
+        errorMessage: isIdle
+          ? 'Session locked automatically due to inactivity.'
+          : null,
+        guidanceEvent: isIdle ? 'SESSION_EXPIRED' : 'VAULT_LOCKED',
       });
     } catch (err) {
       const detail = extractErrorMessage(err);
@@ -685,6 +940,47 @@ export const useAppStore = create<AppState>((set, get) => {
         err instanceof BackendUnavailableError
           ? `Vault lock could not be confirmed: ${detail} Protected operations are blocked.`
           : `Vault lock could not be confirmed by the security backend (${detail}). Protected operations are blocked until lock succeeds.`;
+      set({
+        lockConfirmationFailed: true,
+        isBusy: false,
+        actionError: failureMessage,
+        lastNotice: null,
+        auraState: 'retry',
+        auraMessage: failureMessage,
+        captionVisible: true,
+      });
+    }
+  },
+
+  logoutVault: async () => {
+    getVoiceEngine().stop();
+    set({
+      isBusy: true,
+      actionError: null,
+      lastNotice: null,
+      stepUpPrompt: null,
+      activeSection: 'dashboard',
+      navHistory: ['dashboard'],
+      navIndex: 0,
+      invalidRoute: null,
+      stealthBlur: false,
+      items: [],
+      auditLogs: [],
+      isSpeaking: false,
+      lockConfirmationFailed: false,
+    });
+    try {
+      await logoutVaultSession();
+      applySessionCleared('logged_out', {
+        clearAccountBadge: true,
+        guidanceEvent: 'USER_LOGGED_OUT',
+      });
+    } catch (err) {
+      const detail = extractErrorMessage(err);
+      const failureMessage =
+        err instanceof BackendUnavailableError
+          ? `Logout could not be confirmed: ${detail} Protected operations are blocked.`
+          : `Logout could not be confirmed by the security backend (${detail}). Protected operations are blocked until session termination succeeds.`;
       set({
         lockConfirmationFailed: true,
         isBusy: false,
@@ -733,13 +1029,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().triggerGuidance('FILE_IMPORT_SUCCESS', { state: 'success' });
       return true;
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      set({
-        isBusy: false,
-        actionError: msg,
-        auraState: 'retry',
-        auraMessage: msg,
-      });
+      handleProtectedMutationError(err);
       return false;
     }
   },
@@ -769,13 +1059,7 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       return true;
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      set({
-        isBusy: false,
-        actionError: msg,
-        auraState: 'retry',
-        auraMessage: msg,
-      });
+      handleProtectedMutationError(err);
       return false;
     }
   },
@@ -803,13 +1087,7 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       return true;
     } catch (err) {
-      const msg = extractErrorMessage(err);
-      set({
-        isBusy: false,
-        actionError: msg,
-        auraState: 'retry',
-        auraMessage: msg,
-      });
+      handleProtectedMutationError(err);
       return false;
     }
   },

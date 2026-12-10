@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Info, Mic, Music, PenTool } from 'lucide-react';
 import { DrawCanvas } from '@/components/auth/DrawCanvas';
 import { MelodyMicCapture } from '@/components/auth/MelodyMicCapture';
@@ -20,6 +20,11 @@ export function BehavioralEnrollPanel({
 
   const [modality, setModality] = useState<BehavioralModality>(initialModality);
   const [samples, setSamples] = useState<BehavioralSamplePayload[]>([]);
+
+  useEffect(() => {
+    setModality(initialModality);
+    setSamples([]);
+  }, [initialModality]);
 
   const handleSampleCaptured = async (sample: BehavioralSamplePayload) => {
     const next = [...samples, sample];

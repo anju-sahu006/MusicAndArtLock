@@ -24,6 +24,7 @@ export function LockScreen() {
   const {
     posture,
     displayName,
+    sessionEndedReason,
     failedAttempts,
     isBusy,
     actionError,
@@ -100,12 +101,16 @@ export function LockScreen() {
           </div>
 
           <h1 className="font-heading mt-4 text-[26px] font-bold text-[#F8FAFC]">
-            DrawTune Lock Sealed
+            {sessionEndedReason === 'logged_out'
+              ? 'DrawTune Lock — Signed Out'
+              : 'DrawTune Lock Sealed'}
           </h1>
           <p className="mt-1.5 text-[14px] text-[#CBD5E1]">
-            {displayName
-              ? `Welcome back, ${displayName}. Unlock with your behavioral pattern or fallback credential.`
-              : 'Vault keys are cleared from memory. Verify locally to unlock.'}
+            {sessionEndedReason === 'logged_out'
+              ? 'Signed out cleanly. Your encrypted vault, files, and recovery keys are preserved locally. Authenticate to start a new session.'
+              : displayName
+                ? `Welcome back, ${displayName}. Unlock with your behavioral pattern or fallback credential.`
+                : 'Vault keys are cleared from memory. Verify locally to unlock.'}
           </p>
         </div>
 

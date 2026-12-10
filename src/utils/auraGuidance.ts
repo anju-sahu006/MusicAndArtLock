@@ -13,6 +13,13 @@ export type AuraGuidanceEvent =
   | 'RECOVERY_OTP_READY'
   | 'VAULT_LOCKED'
   | 'VAULT_UNLOCKED'
+  | 'SESSION_EXPIRED'
+  | 'USER_LOGGED_OUT'
+  | 'PASSWORD_CHANGED'
+  | 'PIN_CHANGED'
+  | 'RECOVERY_KEY_VERIFIED'
+  | 'BEHAVIORAL_REMOVED'
+  | 'SESSION_SETTINGS_SAVED'
   | 'FILE_IMPORT_SUCCESS'
   | 'MEDIA_VIEWER_OPENED'
   | 'MEDIA_VIEWER_UNSUPPORTED'
@@ -53,6 +60,13 @@ const GUIDANCE_CATALOG: Record<AuraGuidanceEvent, string> = {
     'Enter your email address to verify account ownership. Email alone never unlocks your files.',
   VAULT_LOCKED: 'Vault sealed and session keys cleared from memory.',
   VAULT_UNLOCKED: 'Vault unlocked locally. Your protected workspace is ready.',
+  SESSION_EXPIRED: 'Session locked automatically due to inactivity. Keys cleared from memory.',
+  USER_LOGGED_OUT: 'Signed out cleanly. Your local encrypted vault remains safely sealed.',
+  PASSWORD_CHANGED: 'Master Password updated locally. Existing encrypted files remain intact.',
+  PIN_CHANGED: 'Backup PIN updated locally without re-encrypting your vault.',
+  RECOVERY_KEY_VERIFIED: 'Offline Recovery Key verified against your encrypted vault slot.',
+  BEHAVIORAL_REMOVED: 'Behavioral template removed. Password and recovery fallbacks remain active.',
+  SESSION_SETTINGS_SAVED: 'Session auto-lock settings updated in encrypted storage.',
   FILE_IMPORT_SUCCESS: 'Selected files encrypted locally into the protected vault.',
   MEDIA_VIEWER_OPENED: 'Protected preview opened strictly in memory.',
   MEDIA_VIEWER_UNSUPPORTED: 'This file format cannot be previewed inline.',

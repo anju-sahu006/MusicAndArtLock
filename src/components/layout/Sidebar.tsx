@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Activity,
@@ -9,8 +10,10 @@ import {
   Image,
   LayoutDashboard,
   Lock,
+  LogOut,
   Settings,
   ShieldCheck,
+  UserCheck,
 } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import type { NavSection } from '@/types/vault';
@@ -35,10 +38,15 @@ export function Sidebar() {
   const {
     activeSection,
     sidebarCollapsed,
+    displayName,
+    emailMasked,
+    isBusy,
     navigateTo,
     toggleSidebar,
     lockVault,
+    logoutVault,
   } = useAppStore();
+  const [confirmLogout, setConfirmLogout] = useState(false);
 
   return (
     <aside
@@ -108,17 +116,75 @@ export function Sidebar() {
         })}
       </nav>
 
-      {/* Bottom Controls: Lock Vault + Collapse */}
+      {/* Bottom Controls: Account Badge + Lock Vault + Logout + Collapse */}
       <div className="space-y-2 border-t border-slate-400/10 p-3">
+        {!sidebarCollapsed && displayName && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-slate-400/10 bg-[#0C1428]/80 px-3 py-2">
+            <UserCheck className="h-4 w-4 shrink-0 text-[#22D3EE]" />
+            <div className="min-w-0">
+              <p className="truncate text-[12px] font-medium text-[#F8FAFC]">{displayName}</p>
+              {emailMasked && (
+                <p className="font-mono-tech truncate text-[10px] text-[#94A3B8]">
+                  {emailMasked}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
         <button
           type="button"
+          disabled={isBusy}
           onClick={() => void lockVault()}
-          className="dt-btn-glass flex w-full items-center justify-center gap-2.5 rounded-xl px-3 py-2.5 text-[13px] font-medium"
+          className="dt-btn-glass flex w-full items-center justify-center gap-2.5 rounded-xl px-3 py-2.5 text-[13px] font-medium disabled:opacity-60"
           title="Lock Vault Now (Ctrl+Shift+L)"
         >
           <Lock className="h-4 w-4 text-[#8B5CF6]" />
           {!sidebarCollapsed && <span>Lock Vault</span>}
         </button>
+
+        {!confirmLogout ? (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => setConfirmLogout(true)}
+            aria-label="Logout session"
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-400/15 bg-[#060B18]/75 px-3 py-2 text-[12px] font-medium text-[#CBD5E1] transition-colors hover:border-[#EF4444]/40 hover:text-[#FCA5A5] disabled:opacity-60"
+            title="Sign out of session (preserves vault)"
+          >
+            <LogOut className="h-3.5 w-3.5 text-[#94A3B8]" />
+            {!sidebarCollapsed && <span>Logout</span>}
+          </button>
+        ) : (
+          <div className="space-y-1.5 rounded-xl border border-[#EF4444]/35 bg-[#EF4444]/10 p-2">
+            {!sidebarCollapsed && (
+              <p className="text-[11px] text-[#FCA5A5]">
+                Sign out? Your encrypted vault remains preserved.
+              </p>
+            )}
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  setConfirmLogout(false);
+                  void logoutVault();
+                }}
+                aria-label="Confirm Logout"
+                className="flex-1 rounded-lg border border-[#EF4444]/50 bg-[#EF4444]/25 px-2 py-1 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#EF4444]/35 disabled:opacity-60"
+              >
+                {sidebarCollapsed ? 'Out' : 'Confirm'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmLogout(false)}
+                className="flex-1 rounded-lg border border-slate-400/20 bg-[#0C1428] px-2 py-1 text-[11px] text-[#CBD5E1] hover:bg-[#121C36]"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
 
         <button
           type="button"

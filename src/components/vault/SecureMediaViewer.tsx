@@ -142,11 +142,16 @@ export function SecureMediaViewer({
       .catch((err) => {
         if (cancelled) return;
         clearViewerMediaState();
-        setError(
+        const msg =
           err instanceof Error
             ? err.message
-            : 'Unable to open protected media preview.',
-        );
+            : 'Unable to open protected media preview.';
+        if (/session expired due to inactivity/i.test(msg)) {
+          useAppStore.getState().handleExpiredBackendSession(msg);
+          onClose();
+          return;
+        }
+        setError(msg);
         setLoading(false);
       });
 

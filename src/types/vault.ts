@@ -22,6 +22,7 @@ export type RhythmicModality = 'tap_rhythm' | 'melody_mic';
 export type AuraVisualState = 'idle' | 'listening' | 'verifying' | 'success' | 'retry';
 export type UnlockCredentialMethod = 'password' | 'pin' | 'recovery_key';
 export type BehavioralVerificationOutcome = 'VERIFIED' | 'STEP_UP_REQUIRED' | 'REJECTED';
+export type SessionEndedReason = 'locked' | 'logged_out' | null;
 
 export interface BehavioralEnrollResponse {
   modality: string;
@@ -78,7 +79,13 @@ export interface VaultStateResponse {
   totalEncryptedBytes: number;
   failedAttempts: number;
   lockedUntil: string | null;
+  idleTimeoutMinutes: number;
   posture: SecurityPosture;
+}
+
+export interface RemoveBehavioralResponse {
+  enrolledModalities: string[];
+  vaultState: VaultStateResponse;
 }
 
 export interface RecoveryKeyBundleResponse {

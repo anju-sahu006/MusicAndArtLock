@@ -19,6 +19,7 @@ export function App() {
     invalidRoute,
     isVaultUnlocked,
     lockConfirmationFailed,
+    idleTimeoutMinutes,
     actionError,
     isBusy,
     showOnboarding,
@@ -77,6 +78,57 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [toggleStealthBlur, lockVault, goBack, goForward]);
+
+  // Single authoritative idle auto-lock watcher when vault is unlocked
+  useEffect(() => {
+    if (
+      !isVaultUnlocked ||
+      lockConfirmationFailed ||
+      showOnboarding ||
+      idleTimeoutMinutes <= 0
+    ) {
+      return;
+    }
+
+    const timeoutMs = idleTimeoutMinutes * 60_000;
+    let timerId: number | undefined;
+
+    const resetTimer = () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+      timerId = window.setTimeout(() => {
+        void lockVault({ reason: 'idle' });
+      }, timeoutMs);
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'mousemove',
+      'touchstart',
+      'focus',
+    ];
+    for (const evt of events) {
+      window.addEventListener(evt, resetTimer, { passive: true });
+    }
+    resetTimer();
+
+    return () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+      for (const evt of events) {
+        window.removeEventListener(evt, resetTimer);
+      }
+    };
+  }, [
+    isVaultUnlocked,
+    lockConfirmationFailed,
+    showOnboarding,
+    idleTimeoutMinutes,
+    lockVault,
+  ]);
 
   if (showOnboarding) {
     return (

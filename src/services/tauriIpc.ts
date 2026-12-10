@@ -8,6 +8,7 @@ import type {
   OtpVerifyResponse,
   ProtectedMediaPreview,
   RecoveryKeyBundleResponse,
+  RemoveBehavioralResponse,
   RhythmicModality,
   VaultItemSummary,
   VaultStateResponse,
@@ -84,6 +85,7 @@ export async function fetchVaultState(): Promise<VaultStateResponse> {
       totalEncryptedBytes: 0,
       failedAttempts: 0,
       lockedUntil: null,
+      idleTimeoutMinutes: 15,
       posture: {
         score: null,
         backendConfirmed: false,
@@ -291,4 +293,74 @@ export async function openProtectedMediaPreview(
     );
   }
   return invoke<ProtectedMediaPreview>('open_protected_media_preview', { itemId });
+}
+
+export async function changeMasterPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Changing Master Password requires the native Rust cryptographic backend.',
+    );
+  }
+  await invoke('change_master_password', {
+    payload: { currentPassword, newPassword },
+  });
+}
+
+export async function changeBackupPin(
+  currentPin: string,
+  newPin: string,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Changing Backup PIN requires the native Rust cryptographic backend.',
+    );
+  }
+  await invoke('change_backup_pin', {
+    payload: { currentPin, newPin },
+  });
+}
+
+export async function verifyRecoveryKey(recoveryKey: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Recovery Key verification requires the native Rust cryptographic backend.',
+    );
+  }
+  await invoke('verify_recovery_key', { recoveryKey });
+}
+
+export async function removeBehavioralModality(
+  modality: string,
+): Promise<RemoveBehavioralResponse> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Managing behavioral templates requires the encrypted SQLCipher backend.',
+    );
+  }
+  return invoke<RemoveBehavioralResponse>('remove_behavioral_modality', { modality });
+}
+
+export async function updateSessionSettings(
+  idleTimeoutMinutes: number,
+): Promise<VaultStateResponse> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Persisting session timeout settings requires the encrypted SQLCipher backend.',
+    );
+  }
+  return invoke<VaultStateResponse>('update_session_settings', {
+    payload: { idleTimeoutMinutes },
+  });
+}
+
+export async function logoutVaultSession(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new BackendUnavailableError(
+      'Native Rust session logout requires the Tauri desktop runtime.',
+    );
+  }
+  await invoke('logout_session');
 }

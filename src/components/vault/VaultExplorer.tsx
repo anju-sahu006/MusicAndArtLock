@@ -33,6 +33,7 @@ export function VaultExplorer({ filter, title }: VaultExplorerProps) {
     removeItem,
     navigateTo,
     setAura,
+    handleExpiredBackendSession,
   } = useAppStore();
   const [localError, setLocalError] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
@@ -81,6 +82,10 @@ export function VaultExplorer({ filter, title }: VaultExplorerProps) {
       setAura('success', 'Protected item decrypted cleanly.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to decrypt item.';
+      if (/session expired due to inactivity/i.test(msg)) {
+        handleExpiredBackendSession(msg);
+        return;
+      }
       setLocalError(msg);
       setAura('retry', msg);
     } finally {
