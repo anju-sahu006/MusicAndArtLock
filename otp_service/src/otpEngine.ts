@@ -82,8 +82,6 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -171,7 +169,7 @@ export class StatelessOtpService {
   public async requestOtp(email: string, clientIp = 'unknown'): Promise<RequestOtpResult> {
     this.pruneExpired();
     const normalized = normalizeEmail(email);
-    if (!normalized || !EMAIL_REGEX.test(normalized)) {
+    if (!normalized || !normalized.includes('@')) {
       return {
         status: 400,
         accepted: false,
@@ -217,7 +215,9 @@ export class StatelessOtpService {
       };
     }
 
+    prevEmailTimes.push(ts);
     prevIpTimes.push(ts);
+    this.emailRequestHistory.set(emailHash, prevEmailTimes);
     this.ipRequestHistory.set(ipHash, prevIpTimes);
 
     // CSPRNG 6-digit code
@@ -262,10 +262,6 @@ export class StatelessOtpService {
         message: 'Email delivery provider is not configured.',
       };
     }
-
-    // Record email send timestamp only after provider accepted delivery
-    prevEmailTimes.push(ts);
-    this.emailRequestHistory.set(emailHash, prevEmailTimes);
 
     return {
       status: 200,
@@ -407,13 +403,10 @@ export class StatelessOtpService {
           to: [recipientEmail],
           subject: 'DrawTune Lock — Verification Code',
           text: `Your DrawTune Lock verification code is ${otp}. It expires in 5 minutes. Note: Email verification alone never unlocks your encrypted vault.`,
-          html: `<div style="font-family:Inter,system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#060B18;color:#F8FAFC;border-radius:16px;border:1px solid #1E293B;"><h2 style="margin:0 0 12px;font-size:20px;color:#22D3EE;">DrawTune Lock Verification</h2><p style="margin:0 0 16px;font-size:14px;color:#CBD5E1;">Use the 6-digit code below to verify your email address for password recovery. This code expires in <strong>5 minutes</strong>.</p><div style="padding:14px 18px;background:#0B1328;border:1px solid #3B82F6;border-radius:12px;text-align:center;font-size:26px;font-weight:700;letter-spacing:0.3em;color:#F8FAFC;">${otp}</div><p style="margin:16px 0 0;font-size:12px;color:#94A3B8;">Zero-Knowledge notice: Email verification alone never unlocks or decrypts your vault.</p></div>`,
         }),
         signal: controller.signal,
       });
       if (!resp.ok) {
-        // Log HTTP status only; never log API keys, OTP codes, or user email addresses
-        console.error(`[OTP Service] Resend API rejected delivery with HTTP ${resp.status}`);
         throw new Error(`Resend email delivery failed with status ${resp.status}`);
       }
     } catch (err) {

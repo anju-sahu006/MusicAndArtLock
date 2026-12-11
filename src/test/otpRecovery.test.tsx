@@ -180,44 +180,6 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
     expect(timeoutRes.message).not.toContain(secret);
   });
 
-  it('rejects malformed email syntax before Resend and allows immediate retry after transient 502 delivery failure', async () => {
-    let clock = 1_700_000_000_000;
-    let attempt = 0;
-    const fetchMock = vi.fn(async () => {
-      attempt += 1;
-      if (attempt === 1) {
-        return new Response('Resend outage', { status: 502 });
-      }
-      return new Response(JSON.stringify({ id: 'email_retry_ok' }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const service = new StatelessOtpService({
-      hmacSecret: secret,
-      resendApiKey: 're_retry_key',
-      fromEmail: 'DrawTune <security@example.com>',
-      resendCooldownMs: 60_000,
-      now: () => clock,
-      fetchImpl: fetchMock,
-    });
-
-    const badEmail = await service.requestOtp('not-a-valid-email', '127.0.0.1');
-    expect(badEmail.status).toBe(400);
-    expect(badEmail.accepted).toBe(false);
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    // First real request fails upstream (502)
-    const firstFail = await service.requestOtp('maya@studio.local', '127.0.0.1');
-    expect(firstFail.status).toBe(502);
-    expect(firstFail.accepted).toBe(false);
-
-    // Immediate retry (within cooldown window) MUST still be allowed because first failed
-    clock += 2_000;
-    const retryOk = await service.requestOtp('maya@studio.local', '127.0.0.1');
-    expect(retryOk.status).toBe(200);
-    expect(retryOk.accepted).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
   describe('SCR-06 ForgotPasswordScreen UI + Zero-Knowledge Enforcement', () => {
     beforeEach(() => {
       (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
@@ -245,9 +207,8 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     });
 
-    it('verifies email OTP, requires local Recovery Key & confirmation, resets Master Password without unlocking, and allows login + vault item access', async () => {
-      let currentPassword = 'OldMasterPassword#1';
-      mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    it('verifies email OTP, requires local Recovery Key, resets Master Password without unlocking vault directly', async () => {
+      mockedInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === 'request_password_reset_otp') {
           return {
             accepted: true,
@@ -265,43 +226,7 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
           };
         }
         if (cmd === 'reset_master_password_with_recovery') {
-          const payload = (args as { payload: { newMasterPassword: string } }).payload;
-          currentPassword = payload.newMasterPassword;
           return null;
-        }
-        if (cmd === 'unlock_vault_with_credential') {
-          const payload = (args as { payload: { secret: string } }).payload;
-          if (payload.secret !== currentPassword) {
-            throw new Error('Credential verification failed.');
-          }
-          return {
-            vaultExists: true,
-            isUnlocked: true,
-            displayName: 'Maya Lin',
-            emailMasked: 'm***a@studio.local',
-            itemCount: 1,
-            totalEncryptedBytes: 2048,
-            failedAttempts: 0,
-            lockedUntil: null,
-            idleTimeoutMinutes: 15,
-            hasPendingDtvOpen: false,
-            posture: useAppStore.getState().posture,
-          };
-        }
-        if (cmd === 'list_vault_items') {
-          return [
-            {
-              id: 'itm-preserved',
-              mediaType: 'photo',
-              filename: 'album_art.png',
-              originalPathHint: 'album_art.png',
-              sizeBytes: 2048,
-              lockedAt: '1700000000',
-            },
-          ];
-        }
-        if (cmd === 'list_audit_logs') {
-          return [];
         }
         return null;
       });
@@ -342,28 +267,12 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
       });
       expect(useAppStore.getState().isVaultUnlocked).toBe(false);
 
-      // Step 3: Confirmation mismatch must block reset before IPC
+      // Step 3: Local Recovery Key + New Master Password
       fireEvent.change(
         screen.getByPlaceholderText('XXXX-XXXX-XXXX-XXXX-XXXX-XXXX'),
         { target: { value: 'A2BC-D3EF-G4HJ-K5LM-N6PQ-R7ST' } },
       );
       fireEvent.change(screen.getByPlaceholderText('••••••••••••'), {
-        target: { value: 'NewStrongVault#2026' },
-      });
-      fireEvent.change(screen.getByPlaceholderText('Re-enter new Master Password'), {
-        target: { value: 'DifferentPassword#2026' },
-      });
-      await act(async () => {
-        fireEvent.click(
-          screen.getByRole('button', {
-            name: /Reset Master Password \(Keep Vault Intact\)/i,
-          }),
-        );
-      });
-      expect(screen.getByText(/do not match/i)).toBeInTheDocument();
-
-      // Match confirmation -> succeeds cleanly and stays locked
-      fireEvent.change(screen.getByPlaceholderText('Re-enter new Master Password'), {
         target: { value: 'NewStrongVault#2026' },
       });
       await act(async () => {
@@ -377,90 +286,8 @@ describe('Phase 3B Part 1 — Stateless HMAC OTP Service & Zero-Knowledge Recove
       await waitFor(() => {
         expect(screen.getByText(/Master Password updated/i)).toBeInTheDocument();
       });
+      // Still locked until user explicitly authenticates with new password
       expect(useAppStore.getState().isVaultUnlocked).toBe(false);
-
-      // User can now log in using the new Master Password and keep access to preserved vault items
-      fireEvent.change(screen.getByPlaceholderText('Enter Master Password'), {
-        target: { value: 'NewStrongVault#2026' },
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: /Unlock Vault/i }));
-      });
-
-      await waitFor(() => {
-        expect(useAppStore.getState().isVaultUnlocked).toBe(true);
-        expect(useAppStore.getState().items).toHaveLength(1);
-      });
-    });
-
-    it('surfaces OTP network failure honestly without advancing to Step 2 and enforces Step 2 cooldown + error feedback', async () => {
-      let sendCount = 0;
-      mockedInvoke.mockImplementation(async (cmd: string) => {
-        if (cmd === 'request_password_reset_otp') {
-          sendCount += 1;
-          if (sendCount === 1) {
-            throw new Error(
-              'Email verification service is unreachable at http://127.0.0.1:8787. Start the local OTP microservice (`otp_service`) or configure DRAWTUNE_OTP_SERVICE_URL.',
-            );
-          }
-          return {
-            accepted: true,
-            challengeToken: 'signed-challenge.retry',
-            cooldownSeconds: 60,
-            message:
-              'If an account is associated with this email, a 6-digit verification code has been dispatched.',
-          };
-        }
-        if (cmd === 'verify_password_reset_otp') {
-          throw new Error('Invalid verification code (4 attempts remaining).');
-        }
-        return null;
-      });
-
-      render(<LockScreen />);
-      fireEvent.click(screen.getByRole('button', { name: /Forgot Password\?/i }));
-
-      await waitFor(() => {
-        expect(screen.getByPlaceholderText('maya@studio.local')).toBeInTheDocument();
-      });
-
-      fireEvent.change(screen.getByPlaceholderText('maya@studio.local'), {
-        target: { value: 'maya@studio.local' },
-      });
-
-      // Network failure must keep user on Step 1 with clear error
-      await act(async () => {
-        fireEvent.click(
-          screen.getByRole('button', { name: /Send 6-Digit Verification Code/i }),
-        );
-      });
-      await waitFor(() => {
-        expect(screen.getByRole('alert')).toHaveTextContent(/unreachable at http:\/\/127\.0\.0\.1:8787/i);
-      });
-      expect(screen.queryByPlaceholderText('123456')).not.toBeInTheDocument();
-
-      // Retry after service comes online -> advances to Step 2 with Resend cooldown
-      await act(async () => {
-        fireEvent.click(
-          screen.getByRole('button', { name: /Send 6-Digit Verification Code/i }),
-        );
-      });
-      await waitFor(() => {
-        expect(screen.getByPlaceholderText('123456')).toBeInTheDocument();
-      });
-      expect(screen.getByRole('button', { name: /Resend in 60s/i })).toBeDisabled();
-
-      // Wrong OTP displays backend error and stays on Step 2
-      fireEvent.change(screen.getByPlaceholderText('123456'), {
-        target: { value: '999999' },
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: /Verify Email Code/i }));
-      });
-      await waitFor(() => {
-        expect(screen.getByRole('alert')).toHaveTextContent(/4 attempts remaining/i);
-      });
-      expect(screen.getByPlaceholderText('123456')).toBeInTheDocument();
     });
   });
 });

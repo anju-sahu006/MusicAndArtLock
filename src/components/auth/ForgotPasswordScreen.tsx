@@ -32,7 +32,6 @@ export function ForgotPasswordScreen({
   const [recoveryMethod, setRecoveryMethod] = useState<'recovery_key' | 'pin'>('recovery_key');
   const [recoverySecret, setRecoverySecret] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [isBusy, setIsBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -46,9 +45,7 @@ export function ForgotPasswordScreen({
   }, [step, triggerGuidance]);
 
   useEffect(() => {
-    return () => {
-      interruptVoice();
-    };
+    return () => interruptVoice();
   }, [interruptVoice]);
 
   useEffect(() => {
@@ -61,9 +58,7 @@ export function ForgotPasswordScreen({
 
   const handleRequestOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
-    const trimmedEmail = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedEmail)) {
+    if (!email.trim().includes('@')) {
       setError('Enter your registered email address.');
       return;
     }
@@ -71,17 +66,16 @@ export function ForgotPasswordScreen({
     setStatusMessage(null);
     setIsBusy(true);
     try {
-      const resp = await requestPasswordResetOtp(trimmedEmail);
+      const resp = await requestPasswordResetOtp(email.trim());
       if (resp.cooldownSeconds) {
         setCooldown(resp.cooldownSeconds);
       }
       if (resp.accepted && resp.challengeToken) {
         setChallengeToken(resp.challengeToken);
-        setOtp('');
         setStatusMessage(resp.message);
         setStep(2);
       } else {
-        setError(resp.message || 'Email verification provider did not confirm delivery.');
+        setError(resp.message);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send OTP code.');
@@ -92,7 +86,6 @@ export function ForgotPasswordScreen({
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
     if (!/^\d{6}$/.test(otp.trim())) {
       setError('Enter the 6-digit verification code.');
       return;
@@ -121,21 +114,12 @@ export function ForgotPasswordScreen({
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
-    if (!recoverySecret.trim()) {
-      setError('Enter your Offline Recovery Key or 6-digit Backup PIN.');
-      return;
-    }
-    if (recoveryMethod === 'pin' && !/^\d{6}$/.test(recoverySecret.trim())) {
-      setError('Backup PIN must be exactly 6 digits.');
-      return;
-    }
     if (newPassword.length < 10) {
       setError('New Master Password must be at least 10 characters.');
       return;
     }
-    if (newPassword !== confirmPassword) {
-      setError('New Master Password and confirmation do not match.');
+    if (!recoverySecret.trim()) {
+      setError('Enter your Offline Recovery Key or 6-digit Backup PIN.');
       return;
     }
     setError(null);
@@ -151,7 +135,6 @@ export function ForgotPasswordScreen({
       // Immediately clear sensitive recovery fields from React memory
       setRecoverySecret('');
       setNewPassword('');
-      setConfirmPassword('');
       setVerificationProof('');
       setChallengeToken('');
       onPasswordResetSuccess();
@@ -245,9 +228,7 @@ export function ForgotPasswordScreen({
               className="dt-btn-primary inline-flex w-full items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-medium disabled:opacity-60"
             >
               {isBusy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <span>
-                {isBusy ? 'Sending Verification Code...' : 'Send 6-Digit Verification Code'}
-              </span>
+              <span>Send 6-Digit Verification Code</span>
             </button>
           </form>
         )}
@@ -255,24 +236,6 @@ export function ForgotPasswordScreen({
         {/* Step 2: Enter 6-Digit Email OTP */}
         {step === 2 && (
           <form onSubmit={(e) => void handleVerifyOtp(e)} className="mt-5 space-y-4">
-            <div className="flex items-center justify-between text-[12px] text-[#94A3B8]">
-              <span>Check inbox &amp; spam folder for the 6-digit code.</span>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => {
-                  setStep(1);
-                  setOtp('');
-                  setChallengeToken('');
-                  setStatusMessage(null);
-                  setError(null);
-                }}
-                className="font-medium text-[#22D3EE] hover:underline disabled:opacity-50"
-              >
-                Change Email
-              </button>
-            </div>
-
             <label className="block">
               <span className="text-[12px] font-medium text-[#CBD5E1]">
                 6-Digit Email OTP Code
@@ -303,7 +266,7 @@ export function ForgotPasswordScreen({
                 className="dt-btn-primary inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-medium disabled:opacity-60"
               >
                 {isBusy && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{isBusy ? 'Verifying Code...' : 'Verify Email Code'}</span>
+                <span>Verify Email Code</span>
               </button>
             </div>
           </form>
@@ -382,30 +345,13 @@ export function ForgotPasswordScreen({
               />
             </label>
 
-            <label className="block">
-              <span className="text-[12px] font-medium text-[#CBD5E1]">
-                Confirm New Master Password
-              </span>
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter new Master Password"
-                className="mt-1.5 w-full rounded-xl border border-slate-400/20 bg-[#060B18] px-3.5 py-2.5 text-[14px] text-[#F8FAFC] focus:border-[#3B82F6] focus:outline-none"
-              />
-            </label>
-
             <button
               type="submit"
               disabled={isBusy}
               className="dt-btn-primary inline-flex w-full items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-medium disabled:opacity-60"
             >
               {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-              <span>
-                {isBusy
-                  ? 'Updating Master Password...'
-                  : 'Reset Master Password (Keep Vault Intact)'}
-              </span>
+              <span>Reset Master Password (Keep Vault Intact)</span>
             </button>
           </form>
         )}
