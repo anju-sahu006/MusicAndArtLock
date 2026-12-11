@@ -1295,25 +1295,112 @@ pub struct ResetMasterPasswordPayload {
     pub new_master_password: String,
 }
 
-#[tauri::command]
-pub fn request_password_reset_otp(email: String) -> Result<OtpRequestResponse, String> {
+const GENERIC_OTP_DISPATCH_MESSAGE: &str =
+    "If an account is associated with this email, a 6-digit verification code has been dispatched.";
+
+fn is_valid_email_syntax(email: &str) -> bool {
+    let trimmed = email.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let Some((host, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !host.is_empty() && tld.len() >= 2
+}
+
+pub fn request_password_reset_otp_with_deps<F>(
+    conn: Option<&Connection>,
+    email: &str,
+    send_fn: F,
+) -> Result<OtpRequestResponse, String>
+where
+    F: FnOnce(&str) -> Result<OtpRequestResponse, String>,
+{
     let trimmed = email.trim().to_lowercase();
-    if !trimmed.contains('@') {
+    if !is_valid_email_syntax(&trimmed) {
         return Err("Enter a valid email address.".into());
     }
-    send_otp_request(&trimmed)
+
+    let matches_local_user = match conn {
+        Some(c) => match load_primary_user(c).map_err(|e| e.to_string())? {
+            Some(user) => user.email.trim().to_lowercase() == trimmed,
+            None => false,
+        },
+        None => false,
+    };
+
+    if !matches_local_user {
+        // Avoid spamming unrelated addresses and avoid leaking whether an email is registered locally.
+        return Ok(OtpRequestResponse {
+            accepted: true,
+            challenge_token: Some(format!("unmatched.{}", generate_hex_id())),
+            cooldown_seconds: Some(60),
+            message: GENERIC_OTP_DISPATCH_MESSAGE.to_string(),
+        });
+    }
+
+    send_fn(&trimmed)
 }
 
 #[tauri::command]
-pub fn verify_password_reset_otp(
+pub fn request_password_reset_otp(
+    app: AppHandle,
     email: String,
-    otp: String,
-    challenge_token: String,
-    state: State<'_, VaultRuntimeState>,
-) -> Result<OtpVerifyResponse, String> {
+) -> Result<OtpRequestResponse, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    request_password_reset_otp_with_deps(Some(&conn), &email, send_otp_request)
+}
+
+pub fn verify_password_reset_otp_with_deps<F>(
+    conn: Option<&Connection>,
+    state: &VaultRuntimeState,
+    email: &str,
+    otp: &str,
+    challenge_token: &str,
+    verify_fn: F,
+) -> Result<OtpVerifyResponse, String>
+where
+    F: FnOnce(&str, &str, &str) -> Result<OtpVerifyResponse, String>,
+{
     let trimmed = email.trim().to_lowercase();
-    let resp = send_otp_verify(&trimmed, otp.trim(), &challenge_token)?;
-    if resp.verified {
+    if !is_valid_email_syntax(&trimmed) {
+        return Err("Enter a valid email address.".into());
+    }
+    let cleaned_otp = otp.trim();
+    if cleaned_otp.len() != 6 || !cleaned_otp.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Enter a valid 6-digit verification code.".into());
+    }
+    let cleaned_token = challenge_token.trim();
+    if cleaned_token.is_empty() {
+        return Err("Request a verification code first.".into());
+    }
+
+    let matches_local_user = match conn {
+        Some(c) => match load_primary_user(c).map_err(|e| e.to_string())? {
+            Some(user) => user.email.trim().to_lowercase() == trimmed,
+            None => false,
+        },
+        None => false,
+    };
+
+    if cleaned_token.starts_with("unmatched.") || !matches_local_user {
+        return Err("Verification code is invalid or has expired.".into());
+    }
+
+    let resp = verify_fn(&trimmed, cleaned_otp, cleaned_token)?;
+    if resp.verified
+        && resp
+            .verification_proof
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+    {
         let mut guard = state
             .verified_otp_reset
             .lock()
@@ -1323,14 +1410,29 @@ pub fn verify_password_reset_otp(
     Ok(resp)
 }
 
-/// Resets the Master Password ONLY after Email OTP proof AND local cryptographic
-/// unwrap of the existing VMK using the Offline Recovery Key or Backup PIN.
-/// Never unlocks the vault directly from Email OTP and never deletes an existing vault.
 #[tauri::command]
-pub fn reset_master_password_with_recovery(
+pub fn verify_password_reset_otp(
     app: AppHandle,
-    payload: ResetMasterPasswordPayload,
+    email: String,
+    otp: String,
+    challenge_token: String,
     state: State<'_, VaultRuntimeState>,
+) -> Result<OtpVerifyResponse, String> {
+    let conn = open_db_with_sealed_key(&app)?;
+    verify_password_reset_otp_with_deps(
+        Some(&conn),
+        &state,
+        &email,
+        &otp,
+        &challenge_token,
+        send_otp_verify,
+    )
+}
+
+pub fn reset_master_password_with_recovery_with_deps(
+    state: &VaultRuntimeState,
+    conn: &mut Connection,
+    payload: ResetMasterPasswordPayload,
 ) -> Result<(), String> {
     if payload.verification_proof.trim().is_empty() {
         return Err("Email OTP verification proof is required.".into());
@@ -1341,38 +1443,61 @@ pub fn reset_master_password_with_recovery(
             .verified_otp_reset
             .lock()
             .map_err(|_| "OTP state mutex poisoned".to_string())?;
-        let valid_session_otp = match guard.take() {
-            Some((verified_email, expires_at)) => {
-                verified_email == normalized_email && now_unix_secs() <= expires_at
+        match guard.as_ref() {
+            Some((verified_email, expires_at)) if *verified_email == normalized_email => {
+                if now_unix_secs() > *expires_at {
+                    *guard = None;
+                    return Err("Email OTP verification expired or not verified in this session.".into());
+                }
             }
-            None => false,
-        };
-        if !valid_session_otp {
-            return Err("Email OTP verification expired or not verified in this session.".into());
+            _ => {
+                return Err("Email OTP verification expired or not verified in this session.".into());
+            }
         }
     }
+
     let new_pw = Zeroizing::new(payload.new_master_password);
     if new_pw.len() < 10 {
         return Err("New Master Password must be at least 10 characters.".into());
     }
 
     let recovery_secret = Zeroizing::new(payload.recovery_secret);
-    let conn = open_db_with_sealed_key(&app)?;
-    let user = load_primary_user(&conn)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Recovery failed. Verify your email and local recovery credential.".to_string())?;
-
-    if user.email.trim().to_lowercase() != payload.email.trim().to_lowercase() {
-        return Err("Recovery failed. Verify your email and local recovery credential.".into());
+    if recovery_secret.trim().is_empty() {
+        return Err("Enter your Offline Recovery Key or 6-digit Backup PIN.".into());
     }
 
     let (slot_type, method_label) = match payload.recovery_method.as_str() {
         "recovery_key" => (SlotType::RecoveryKey, "Offline Recovery Key"),
-        "pin" => (SlotType::BackupPin, "Backup PIN"),
+        "pin" => {
+            if recovery_secret.len() != 6 || !recovery_secret.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Backup PIN must be exactly 6 digits.".into());
+            }
+            (SlotType::BackupPin, "Backup PIN")
+        }
         _ => return Err("Select Offline Recovery Key or Backup PIN to unwrap VMK.".into()),
     };
 
-    let slot = load_slot_by_type(&conn, &user.id, slot_type)
+    let user = load_primary_user(conn)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Recovery failed. Verify your email and local recovery credential.".to_string())?;
+
+    if user.email.trim().to_lowercase() != normalized_email {
+        return Err("Recovery failed. Verify your email and local recovery credential.".into());
+    }
+
+    if let Some(ref locked_until_str) = user.locked_until {
+        if let Ok(until_secs) = locked_until_str.parse::<i64>() {
+            let now = now_unix_secs();
+            if now < until_secs {
+                let remaining = until_secs - now;
+                return Err(format!(
+                    "Too many failed attempts. Wait {remaining}s before trying recovery again."
+                ));
+            }
+        }
+    }
+
+    let slot = load_slot_by_type(conn, &user.id, slot_type)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{method_label} slot is unavailable."))?;
 
@@ -1395,16 +1520,28 @@ pub fn reset_master_password_with_recovery(
     let vmk = match unwrap_vmk(&slot, &kek) {
         Ok(k) => k,
         Err(_) => {
-            let _ = record_failed_attempt(&conn, &user.id);
+            let (attempts, locked_until) =
+                record_failed_attempt(conn, &user.id).map_err(|e| e.to_string())?;
             let _ = insert_audit_log(
-                &conn,
+                conn,
                 &user.id,
                 "Password Reset Rejected",
                 method_label,
                 None,
                 "blocked",
             );
-            return Err("Recovery credential did not match. Existing vault remains untouched.".into());
+            if locked_until.is_some() {
+                if let Ok(mut guard) = state.verified_otp_reset.lock() {
+                    *guard = None;
+                }
+                return Err(
+                    "Too many failed recovery attempts. Locked for 60s and verification proof invalidated."
+                        .into(),
+                );
+            }
+            return Err(format!(
+                "Recovery credential did not match (attempt {attempts} of 5). Existing vault remains untouched."
+            ));
         }
     };
 
@@ -1414,18 +1551,34 @@ pub fn reset_master_password_with_recovery(
     let updated_slot = wrap_vmk(SlotType::MasterPassword, &new_pw_kek, new_salt, &vmk)
         .map_err(|e| e.to_string())?;
 
-    update_auth_slot(&conn, &user.id, &updated_slot).map_err(|e| e.to_string())?;
-    reset_failed_attempts(&conn, &user.id).map_err(|e| e.to_string())?;
-    let _ = insert_audit_log(
-        &conn,
+    update_auth_slot_transactional(
+        conn,
         &user.id,
+        &updated_slot,
         "Master Password Reset",
         &format!("Email OTP + {method_label}"),
-        None,
-        "verified",
-    );
+    )
+    .map_err(|e| format!("Failed to persist updated Master Password slot: {e}"))?;
+
+    // Consume single-use OTP session proof only after transactional password update succeeds
+    if let Ok(mut guard) = state.verified_otp_reset.lock() {
+        *guard = None;
+    }
 
     Ok(())
+}
+
+/// Resets the Master Password ONLY after Email OTP proof AND local cryptographic
+/// unwrap of the existing VMK using the Offline Recovery Key or Backup PIN.
+/// Never unlocks the vault directly from Email OTP and never deletes an existing vault.
+#[tauri::command]
+pub fn reset_master_password_with_recovery(
+    app: AppHandle,
+    payload: ResetMasterPasswordPayload,
+    state: State<'_, VaultRuntimeState>,
+) -> Result<(), String> {
+    let mut conn = open_db_with_sealed_key(&app)?;
+    reset_master_password_with_recovery_with_deps(&state, &mut conn, payload)
 }
 
 #[derive(Debug, Serialize)]
@@ -2944,5 +3097,245 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&vault_dir);
         let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn forgot_password_otp_requests_prevent_enumeration_and_surface_delivery_failures() {
+        let (conn, state, _uid, _vmk, _rec_key) = setup_full_test_vault();
+        clear_runtime_session_state(&state).unwrap();
+
+        // 1. Unmatched email must NOT dispatch an OTP to third-party inbox and must look generic
+        let mut called_sender = false;
+        let unmatched_resp = request_password_reset_otp_with_deps(
+            Some(&conn),
+            "stranger@example.com",
+            |_email| {
+                called_sender = true;
+                unreachable!("OTP sender must not be invoked for non-matching email");
+            },
+        )
+        .unwrap();
+        assert!(!called_sender);
+        assert!(unmatched_resp.accepted);
+        let decoy_token = unmatched_resp.challenge_token.unwrap();
+        assert!(decoy_token.starts_with("unmatched."));
+        assert_eq!(unmatched_resp.message, GENERIC_OTP_DISPATCH_MESSAGE);
+
+        // Decoy challenge verification fails generically without creating OTP reset session
+        let decoy_verify_err = verify_password_reset_otp_with_deps(
+            Some(&conn),
+            &state,
+            "stranger@example.com",
+            "123456",
+            &decoy_token,
+            |_, _, _| unreachable!("Verify sender must not be called for unmatched token"),
+        )
+        .unwrap_err();
+        assert!(decoy_verify_err.contains("invalid or has expired"));
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+
+        // 2. Registered email invokes sender and NEVER fakes success on delivery failure
+        let err = request_password_reset_otp_with_deps(
+            Some(&conn),
+            "Maya@Studio.local",
+            |email| {
+                assert_eq!(email, "maya@studio.local");
+                Err("Email verification delivery service is temporarily unavailable.".into())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("unavailable"));
+
+        // 3. Successful dispatch + verify sets OTP reset state
+        let ok_req = request_password_reset_otp_with_deps(
+            Some(&conn),
+            "maya@studio.local",
+            |_| {
+                Ok(OtpRequestResponse {
+                    accepted: true,
+                    challenge_token: Some("signed-chal.xyz".into()),
+                    cooldown_seconds: Some(60),
+                    message: GENERIC_OTP_DISPATCH_MESSAGE.into(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(ok_req.accepted);
+
+        let ok_verify = verify_password_reset_otp_with_deps(
+            Some(&conn),
+            &state,
+            "maya@studio.local",
+            "482910",
+            &ok_req.challenge_token.unwrap(),
+            |email, otp, tok| {
+                assert_eq!(email, "maya@studio.local");
+                assert_eq!(otp, "482910");
+                assert_eq!(tok, "signed-chal.xyz");
+                Ok(OtpVerifyResponse {
+                    verified: true,
+                    verification_proof: Some("signed-proof.abc".into()),
+                    message: "Email ownership verified.".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(ok_verify.verified);
+        assert!(state.verified_otp_reset.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn forgot_password_reset_preserves_vmk_other_slots_and_decrypts_prior_dtv_after_login() {
+        let (mut conn, state, uid, vmk, rec_key) = setup_full_test_vault();
+
+        // Encrypt a protected .dtv file BEFORE password reset
+        let mut vault_dir = std::env::temp_dir();
+        vault_dir.push(format!("dtv_pw_reset_{}", generate_hex_id()));
+        let secret_pdf = b"%PDF-1.7\nConfidential financial recovery test\n%%EOF".to_vec();
+        let enc = encrypt_bytes_to_vault_blob(&vault_dir, &vmk, &secret_pdf).unwrap();
+        let enc_name = encrypt_metadata_string(&vmk, b"DTV1_META_NAME", "statement.pdf").unwrap();
+        let enc_path = encrypt_metadata_string(&vmk, b"DTV1_META_PATH", "statement.pdf").unwrap();
+        insert_vault_item(
+            &conn,
+            &VaultItemRecord {
+                id: "itm-before-reset".into(),
+                user_id: uid.clone(),
+                media_type: "document".into(),
+                encrypted_filename: enc_name,
+                encrypted_original_path: enc_path,
+                vault_blob_uuid: enc.blob_uuid.clone(),
+                original_size_bytes: enc.original_size_bytes as i64,
+                sha256_plaintext_tag: enc.sha256_plaintext_hex.clone(),
+                locked_at: "1700000000".into(),
+            },
+        )
+        .unwrap();
+
+        clear_runtime_session_state(&state).unwrap();
+
+        let pin_slot_before = load_slot_by_type(&conn, &uid, SlotType::BackupPin)
+            .unwrap()
+            .unwrap();
+        let rec_slot_before = load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .unwrap();
+        let hw_slot_before = load_slot_by_type(&conn, &uid, SlotType::HardwareBehavioral)
+            .unwrap()
+            .unwrap();
+
+        // Reset without verified OTP must fail
+        let no_otp_err = reset_master_password_with_recovery_with_deps(
+            &state,
+            &mut conn,
+            ResetMasterPasswordPayload {
+                email: "maya@studio.local".into(),
+                verification_proof: "signed-proof.abc".into(),
+                recovery_method: "recovery_key".into(),
+                recovery_secret: rec_key.clone(),
+                new_master_password: "RecoveredVault#2027".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(no_otp_err.contains("expired or not verified"));
+
+        // Verify OTP in session
+        *state.verified_otp_reset.lock().unwrap() =
+            Some(("maya@studio.local".into(), now_unix_secs() + 300));
+
+        // Wrong recovery key typo fails WITHOUT wiping verified OTP proof
+        let typo_err = reset_master_password_with_recovery_with_deps(
+            &state,
+            &mut conn,
+            ResetMasterPasswordPayload {
+                email: "maya@studio.local".into(),
+                verification_proof: "signed-proof.abc".into(),
+                recovery_method: "recovery_key".into(),
+                recovery_secret: "WRONG-RECOVERY-KEY-0000".into(),
+                new_master_password: "RecoveredVault#2027".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(typo_err.contains("did not match"));
+        assert!(state.verified_otp_reset.lock().unwrap().is_some());
+        assert!(require_unlocked_vmk(&state).is_err());
+
+        // Succeed using real Recovery Key; vault MUST remain locked until login
+        reset_master_password_with_recovery_with_deps(
+            &state,
+            &mut conn,
+            ResetMasterPasswordPayload {
+                email: "maya@studio.local".into(),
+                verification_proof: "signed-proof.abc".into(),
+                recovery_method: "recovery_key".into(),
+                recovery_secret: rec_key,
+                new_master_password: "RecoveredVault#2027".into(),
+            },
+        )
+        .unwrap();
+        assert!(state.verified_otp_reset.lock().unwrap().is_none());
+        assert!(require_unlocked_vmk(&state).is_err());
+
+        // Replay of consumed OTP proof fails
+        assert!(reset_master_password_with_recovery_with_deps(
+            &state,
+            &mut conn,
+            ResetMasterPasswordPayload {
+                email: "maya@studio.local".into(),
+                verification_proof: "signed-proof.abc".into(),
+                recovery_method: "pin".into(),
+                recovery_secret: "123456".into(),
+                new_master_password: "AnotherPass#2028".into(),
+            },
+        )
+        .is_err());
+
+        // Other authentication slots remain untouched (never regenerated or erased)
+        let pin_slot_after = load_slot_by_type(&conn, &uid, SlotType::BackupPin)
+            .unwrap()
+            .unwrap();
+        let rec_slot_after = load_slot_by_type(&conn, &uid, SlotType::RecoveryKey)
+            .unwrap()
+            .unwrap();
+        let hw_slot_after = load_slot_by_type(&conn, &uid, SlotType::HardwareBehavioral)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin_slot_before.ciphertext, pin_slot_after.ciphertext);
+        assert_eq!(rec_slot_before.ciphertext, rec_slot_after.ciphertext);
+        assert_eq!(hw_slot_before.ciphertext, hw_slot_after.ciphertext);
+
+        // Old password MUST fail; new password MUST unlock and decrypt pre-existing .dtv files
+        assert!(unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "OriginalPass#2026".into(),
+            },
+            &state,
+        )
+        .is_err());
+
+        let unlocked = unlock_credential_with_conn(
+            &conn,
+            UnlockCredentialPayload {
+                method: "password".into(),
+                secret: "RecoveredVault#2027".into(),
+            },
+            &state,
+        )
+        .unwrap();
+        assert!(unlocked.is_unlocked);
+
+        let preview =
+            open_protected_media_preview_with_deps(&state, &conn, &vault_dir, "itm-before-reset")
+                .unwrap();
+        assert_eq!(preview.filename, "statement.pdf");
+        assert_eq!(preview.mime_type, "application/pdf");
+        assert_eq!(preview.bytes, secret_pdf);
+
+        let exported =
+            export_vault_item_with_deps(&state, &conn, &vault_dir, "itm-before-reset").unwrap();
+        assert_eq!(exported, secret_pdf);
+
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 }
